@@ -1,25 +1,33 @@
 /*
-  People's Toolkit Mega  v2.0
+  People's Toolkit Mega  v2.2
   ------------------------------------------------------------------------------
   One sketch with everything: the speed tester, car torque test, motor RPM
   meter, the motor lab (inertia torque test with spin-up and coast-down curves,
-  friction, power, calibration, break-in coach, run history), a drag race with
-  pre-stage and stage lights, a Christmas tree, a time slip, dial-your-own
-  handicap starts, a solo pass (no internet needed) and an online room where
-  friends anywhere in the world race their own machines. Results show live on
-  any phone browser over WiFi.
+  friction, power, calibration, break-in coach and run history). Results show
+  live on any phone browser over WiFi. No internet needed.
 
   Written with AI and inputs by Pappagallo Labo.
   Free for anyone to use, copy, modify and share (MIT licence, full text at the
   end of this file). If you improve it, please share it back with everyone.
 
   Board   : any ESP32-S3 dev board (ESP32-S3-WROOM-1 module)
-  Sensor  : one TCRT5000 reflective sensor module (digital DO pin)
-            used for every test below
+  Sensor  : one TCRT5000 reflective sensor module (digital DO pin), or
+            one QRE1113 (analog output). Pick it on the page: Speed tester
+            tab, Sensor. The choice is saved on the board and used by every tab.
+            Both can stay wired at the same time.
 
   Wiring (power the sensor from 3V3, never 5V)
     TCRT5000  VCC -> 3V3   GND -> GND   DO  -> GPIO5
-    (If your sensor is already wired to GPIO4, change TCRT_PIN below to 4.)
+    QRE1113   VCC -> 3V3   GND -> GND   OUT -> GPIO4
+      Use the ANALOG breakout. The "digital" one is a capacitor-timing board and
+      will not work here. Bare QRE1113: LED anode to 3V3 through 100 ohm, LED
+      cathode to GND, collector to GPIO4, 10k from GPIO4 to 3V3, emitter to GND.
+      No knob to set: the board learns the black and white levels by itself.
+      Mount it 1 to 3 mm from the tyre and shade it from sunlight.
+    INA219    VCC -> 3V3   GND -> GND   SDA -> GPIO9   SCL -> GPIO18
+      Optional, volts only. Battery or supply + -> VIN-. Leave VIN+ free.
+      The battery or supply - must be joined to the ESP32 GND.
+      Reads 0 to 26 V. Without it everything else works as before.
 
   Libraries: none to install. Everything used comes with the ESP32 board package.
 
@@ -32,37 +40,28 @@
                        (any scheme with SPIFFS works; it holds the RPM log)
 
   Use
-    1. Set WIFI_SSID, WIFI_PASS and RACE_HOST below (2.4 GHz WiFi or a phone
-       hotspot that has internet).
+    1. Set WIFI_SSID and WIFI_PASS below (2.4 GHz WiFi or a phone hotspot),
+       or leave them empty and set them later from the page.
     2. Upload, then open the Serial Monitor at 115200 baud to see the address.
     3. On a phone on the same network open  http://peoplestoolkit-race.local
        or that IP.
     4. No network after 15 s? The board makes its own: PEOPLES-TOOLKIT-RACE,
        password toolkit123, page at  http://192.168.4.1
-       Everything works there except the online race, which needs internet.
+       Everything works there too.
     5. The WiFi name and password can be changed later from the page
        (Motor lab tab, Settings). The board remembers them. If you edit the
        two lines below and upload again, the lines in the sketch win.
+    6. Update over WiFi: upload this version once by USB. After that, in the
+       Arduino IDE use Sketch > Export Compiled Binary, open the page, go to
+       Motor lab > Update over WiFi and choose the file ending in .ino.bin.
+       If a new version can't start, the board goes back to the old one.
+       Needs a partition scheme with two app slots (the one above has them).
 
   Three tabs
-    Speed tester : tyre speed, gearing, drag race, car torque test
+    Speed tester : tyre speed, gearing, car torque test
     Motor RPM    : motor rpm meter and the flash log that survives WiFi dropouts
     Motor lab    : motor torque test from the armature inertia, washer
                    calibration, break-in coach, run history, saved settings
-
-  Drag race (1/32 scale: 60 ft = 0.57 m, 1/8 mile = 6.29 m, 1/4 mile = 12.57 m)
-    Stop the wheel, press Start (or Solo pass), roll it to the first white line
-    (pre-stage light) and on to the next (stage light). When everyone is staged
-    the tree runs. Leaving the line before your green is a red light. The board
-    times everything from its own pulses: reaction time, 60 ft, 1/8, 1/4 and
-    elapsed time, with a time slip at the end. Dial your own: each racer enters
-    a dial-in time, the slower dial leaves first, and running quicker than your
-    dial is a breakout. More white lines on the tyre give finer times.
-  Online race
-    RACE_HOST is the address of your own free race server (the
-    peoples-toolkit-race-server folder, deployed on Render). Everyone who types
-    the same room code races together. Each board only sends its staging state,
-    distance, speed and time slip. Nothing else leaves your WiFi.
 
   Torque tests (torque = inertia x angular acceleration, no load cell needed)
     Speed tester tab : car on a stand, wheels free, sensor on the tyre line
@@ -98,20 +97,27 @@
 #include "driver/gpio.h"
 #include "soc/gpio_struct.h"
 #include "esp_timer.h"
+#include <Wire.h>
+#include <Update.h>
+#include "esp_ota_ops.h"
+#include "esp_adc/adc_continuous.h"
 
 // ===================== USER SETTINGS =====================
-const char* WIFI_SSID = "YOUR_WIFI_NAME";
-const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
+const char* WIFI_SSID = "";             // your 2.4 GHz WiFi or phone hotspot name
+const char* WIFI_PASS = "";             // its password
 
 const char* AP_SSID = "PEOPLES-TOOLKIT-RACE";   // fallback network made by the board
-const char* AP_PASS = "toolkit123";      // 8+ characters
+const char* AP_PASS = "toolkit123";      // 8+ characters. Change it if others are nearby.
 
-// Address of your race server, e.g. "my-race-server.onrender.com"
-// (no https://, no trailing slash). See the race server README.
-const char* RACE_HOST = "YOUR-RACE-SERVER.onrender.com";
+// Password for updating the board over WiFi (asked for on the page)
+const char* UPDATE_PASS = "toolkit123";   // CHANGE THIS before using Update over WiFi
 
 #define TCRT_PIN   5                     // TCRT5000 DO
 #define TCRT_EDGE  GPIO_INTR_NEGEDGE     // DO goes LOW over white. Use GPIO_INTR_POSEDGE if yours is inverted.
+#define INA_SDA    9                     // INA219 (optional, volts only)
+#define INA_SCL    18
+#define INA_ADDR   0x40
+#define QRE_PIN    4                     // QRE1113 analog OUT. Must be GPIO1 to GPIO10.
 // =========================================================
 
 // Timing (rarely needs changing)
@@ -129,6 +135,23 @@ const char* RACE_HOST = "YOUR-RACE-SERVER.onrender.com";
 #define CH_TCRT     0
 #define NUM_CH      1
 
+// QRE1113 line finder. These stay above the first function: the Arduino IDE needs that.
+struct QreDetector {
+  float hi, lo, prev;                    // black level, white level, last sample
+  int   s1, s2;                          // two samples back, for the spike filter
+  bool  white, ready;
+};
+
+// Time of the last sample in each block. Blocks arrive a little late now and then
+// (WiFi is busy), so count samples and only follow the clock gently.
+struct QreClock {
+  uint32_t end, t0;
+  uint32_t blocks;
+  float    dur, part;                    // measured block length (us)
+  int      late;
+  bool     ready;
+};
+
 // One pulse input. Everything the interrupt touches lives in internal RAM.
 struct PulseChannel {
   volatile uint32_t ring[RING_SIZE];   // pulse timestamps (us)
@@ -144,7 +167,13 @@ struct PulseChannel {
 DRAM_ATTR PulseChannel ch[NUM_CH];
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 
+extern "C" bool verifyRollbackLater();   // see Update over WiFi
+
+enum { SENS_TCRT = 0, SENS_QRE = 1 };
+volatile int sensorType = SENS_TCRT;     // picked on the page, saved on the board
 bool sensorOn = true;
+bool inaOk = false;
+float volts = -1;                        // -1 = no INA219
 bool online = false;      // true = joined your WiFi, false = running its own network
 uint32_t sentHead = 0;    // pulses already streamed to the page
 float hzNow = 0;          // latest pulse rate (updated at 100 Hz)
@@ -170,8 +199,28 @@ static inline void IRAM_ATTR pinIntrOff(gpio_num_t pin) {
   GPIO.pin[pin].val = r.val;
 }
 
-// Pulse capture. Runs from IRAM with a 1 us timestamp.
+// Store one pulse. Call with mux held.
 // An edge closer than 1/4 of the previous period (or MIN_PULSE_US) is ignored.
+static inline void IRAM_ATTR storePulse(PulseChannel* c, uint32_t now) {
+  uint32_t h = c->head;
+  if (h == 0) {
+    c->ring[0] = now;
+    c->lastPeriod = 0;
+    c->head = 1;
+  } else {
+    uint32_t dt = now - c->ring[(h - 1) & RING_MASK];
+    bool restart = dt > TIMEOUT_US;                 // first edge after standstill
+    uint32_t lock = restart ? 0 : (c->lastPeriod >> 2);
+    if (lock < MIN_PULSE_US) lock = MIN_PULSE_US;
+    if (dt >= lock) {
+      c->lastPeriod = restart ? 0 : dt;
+      c->ring[h & RING_MASK] = now;
+      c->head = h + 1;
+    }
+  }
+}
+
+// TCRT5000 pulse capture. Runs from IRAM with a 1 us timestamp.
 void IRAM_ATTR onPulse(void* arg) {
   PulseChannel* c = (PulseChannel*)arg;
   uint32_t now = (uint32_t)esp_timer_get_time();
@@ -189,22 +238,7 @@ void IRAM_ATTR onPulse(void* arg) {
     return;
   }
 
-  uint32_t h = c->head;
-  if (h == 0) {
-    c->ring[0] = now;
-    c->lastPeriod = 0;
-    c->head = 1;
-  } else {
-    uint32_t dt = now - c->ring[(h - 1) & RING_MASK];
-    bool restart = dt > TIMEOUT_US;                 // first edge after standstill
-    uint32_t lock = restart ? 0 : (c->lastPeriod >> 2);
-    if (lock < MIN_PULSE_US) lock = MIN_PULSE_US;
-    if (dt >= lock) {
-      c->lastPeriod = restart ? 0 : dt;
-      c->ring[h & RING_MASK] = now;
-      c->head = h + 1;
-    }
-  }
+  storePulse(c, now);
   portEXIT_CRITICAL_ISR(&mux);
 }
 
@@ -228,7 +262,7 @@ void serviceChatter() {
     portENTER_CRITICAL(&mux);
     if (ch[c].paused && (uint32_t)(now - ch[c].pausedAt) >= STORM_PAUSE_US) {
       ch[c].paused = false;
-      resume = sensorOn;
+      resume = sensorOn && sensorType == SENS_TCRT;
     }
     portEXIT_CRITICAL(&mux);
     if (resume) gpio_intr_enable(ch[c].pin);
@@ -276,21 +310,213 @@ float computeHz(int c, uint32_t &pulses) {
   return hz;
 }
 
-void setSensor(bool on) {
-  if (on == sensorOn) return;
-  sensorOn = on;
-  for (int c = 0; c < NUM_CH; c++) {
-    if (on) {
-      portENTER_CRITICAL(&mux);
-      ch[c].head = 0;
-      ch[c].lastPeriod = 0;
-      ch[c].paused = false;
-      portEXIT_CRITICAL(&mux);
-      gpio_intr_enable(ch[c].pin);
-    } else {
-      gpio_intr_disable(ch[c].pin);
+// ---------------------------------------------------------
+// QRE1113: the sensor gives a voltage (black = high, white = low). The ADC samples
+// it 50,000 times a second in the background and the code below finds the lines.
+// The black and white levels are tracked all the time, so there is nothing to adjust.
+#define QRE_RATE     50000               // samples per second
+#define QRE_FRAME    500                 // samples handled at a time (10 ms)
+#define QRE_MIN      300.0f              // smallest black-white difference that counts (of 4095)
+#define QRE_FORGET   (1.0f / (2.0f * QRE_RATE))   // old levels fade over about 2 s
+
+// One sample in. True when a white line starts; frac = where between the last two samples.
+static bool qreStep(QreDetector& d, int raw, float& frac) {
+  if (!d.ready) { d.s1 = d.s2 = raw; d.hi = d.lo = d.prev = raw; d.white = false; d.ready = true; }
+  int a = d.s1, b = d.s2, m;             // median of 3 removes single-sample spikes
+  if (a > b) { int t = a; a = b; b = t; }
+  m = raw < a ? a : (raw > b ? b : raw);
+  d.s1 = d.s2;
+  d.s2 = raw;
+
+  float v = m;
+  if (v > d.hi) d.hi = v; else d.hi -= (d.hi - v) * QRE_FORGET;
+  if (v < d.lo) d.lo = v; else d.lo += (v - d.lo) * QRE_FORGET;
+  float span = d.hi - d.lo, p = d.prev;
+  d.prev = v;
+  if (span < QRE_MIN) return false;      // nothing moving past: ignore noise
+  if (d.white) {
+    if (v > d.lo + 0.6f * span) d.white = false;
+    return false;
+  }
+  float th = d.lo + 0.4f * span;
+  if (v >= th) return false;
+  d.white = true;
+  frac = p > v ? (p - th) / (p - v) : 1.0f;
+  if (frac < 0) frac = 0;
+  if (frac > 1) frac = 1;
+  return true;
+}
+
+static uint32_t qreBlockEnd(QreClock& k, uint32_t now) {
+  const float nominal = 1e6f * QRE_FRAME / QRE_RATE;
+  if (!k.ready) {
+    k.end = k.t0 = now; k.blocks = 0; k.dur = nominal; k.part = 0; k.late = 0; k.ready = true;
+    return now;
+  }
+  k.blocks++;
+  k.part += k.dur;
+  uint32_t whole = (uint32_t)k.part;
+  k.part -= whole;
+  k.end += whole;
+  int32_t err = (int32_t)(now - k.end);
+  if (err < 0) k.end = now;              // a sample can't be from the future
+  else if (err > 3000) {
+    if (++k.late > 8) { k.ready = false; return qreBlockEnd(k, now); }   // samples were lost: start again
+  } else {
+    k.late = 0;
+    k.end += err > 2 ? 2 : err;
+    if (k.blocks >= 200) {
+      float d = (float)(uint32_t)(now - k.t0) / k.blocks;
+      if (d > nominal * 0.95f && d < nominal * 1.05f) k.dur = d;
+      if (k.blocks >= 100000) { k.t0 = now; k.blocks = 0; }              // before the 32-bit clock wraps
     }
   }
+  return k.end;
+}
+
+adc_continuous_handle_t qreAdc = NULL;
+volatile bool qreIdle = true;            // the QRE1113 task is not touching the ADC
+volatile bool qreRun = false, qreRestart = false, qreLost = false;
+volatile uint32_t qreDone = 0, qreTimes[16];
+volatile int qreBlack = 0, qreWhite = 0;   // levels for the page
+
+static bool IRAM_ATTR onQreBlock(adc_continuous_handle_t, const adc_continuous_evt_data_t*, void*) {
+  uint32_t n = qreDone;
+  qreTimes[n & 15] = (uint32_t)esp_timer_get_time();
+  qreDone = n + 1;
+  return false;
+}
+static bool IRAM_ATTR onQreLost(adc_continuous_handle_t, const adc_continuous_evt_data_t*, void*) {
+  qreLost = true;
+  return false;
+}
+
+void qreTask(void*) {
+  static uint8_t block[QRE_FRAME * SOC_ADC_DIGI_RESULT_BYTES];
+  static QreDetector det;
+  static QreClock clk;
+  uint32_t got = 0;
+  for (;;) {
+    if (!qreRun) { qreIdle = true; vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+    qreIdle = false;
+    if (qreRestart || qreLost) {
+      bool lost = qreLost;
+      qreRestart = false; qreLost = false;
+      det.ready = false; clk.ready = false;
+      got = 0;
+      if (lost) {                        // fell behind: throw away the backlog and carry on
+        uint32_t skip = 0;
+        while (adc_continuous_read(qreAdc, block, sizeof(block), &skip, 0) == ESP_OK) {}
+        got = qreDone;
+      }
+    }
+    uint32_t bytes = 0;
+    if (adc_continuous_read(qreAdc, block, sizeof(block), &bytes, 100) != ESP_OK) { vTaskDelay(1); continue; }
+    uint32_t end = qreBlockEnd(clk, qreTimes[got & 15]);
+    got++;
+    int n = bytes / SOC_ADC_DIGI_RESULT_BYTES;
+    float step = clk.dur / QRE_FRAME;
+    for (int i = 0; i < n; i++) {
+      const adc_digi_output_data_t* r = (const adc_digi_output_data_t*)(block + i * SOC_ADC_DIGI_RESULT_BYTES);
+      float frac;
+      if (!qreStep(det, r->type2.data, frac)) continue;
+      uint32_t t = end - (uint32_t)((n - i - frac) * step);
+      portENTER_CRITICAL(&mux);
+      if (qreRun) storePulse(&ch[CH_TCRT], t);
+      portEXIT_CRITICAL(&mux);
+    }
+    qreBlack = (int)det.hi;
+    qreWhite = (int)det.lo;
+  }
+}
+
+// Prepare the ADC once, the first time the QRE1113 is picked
+bool qreBegin() {
+  if (qreAdc) return true;
+  adc_unit_t unit;
+  adc_channel_t chan;
+  if (adc_continuous_io_to_channel(QRE_PIN, &unit, &chan) != ESP_OK || unit != ADC_UNIT_1) {
+    Serial.println("QRE_PIN must be GPIO1 to GPIO10");
+    return false;
+  }
+  adc_continuous_handle_cfg_t hc = {};
+  hc.conv_frame_size = QRE_FRAME * SOC_ADC_DIGI_RESULT_BYTES;
+  hc.max_store_buf_size = hc.conv_frame_size * 8;
+  adc_continuous_handle_t h = NULL;
+  if (adc_continuous_new_handle(&hc, &h) != ESP_OK) return false;
+  adc_digi_pattern_config_t pat = {};
+  pat.atten = ADC_ATTEN_DB_12;
+  pat.channel = chan;
+  pat.unit = ADC_UNIT_1;
+  pat.bit_width = ADC_BITWIDTH_12;
+  adc_continuous_config_t cc = {};
+  cc.pattern_num = 1;
+  cc.adc_pattern = &pat;
+  cc.sample_freq_hz = QRE_RATE;
+  cc.conv_mode = ADC_CONV_SINGLE_UNIT_1;
+  cc.format = ADC_DIGI_OUTPUT_FORMAT_TYPE2;
+  adc_continuous_evt_cbs_t cb = {};
+  cb.on_conv_done = onQreBlock;
+  cb.on_pool_ovf = onQreLost;
+  if (adc_continuous_config(h, &cc) != ESP_OK ||
+      adc_continuous_register_event_callbacks(h, &cb, NULL) != ESP_OK) {
+    adc_continuous_deinit(h);
+    return false;
+  }
+  qreAdc = h;
+  if (xTaskCreatePinnedToCore(qreTask, "qre", 4096, NULL, 10, NULL, 0) != pdPASS) {
+    adc_continuous_deinit(h);
+    qreAdc = NULL;
+    return false;
+  }
+  return true;
+}
+
+// Switch the chosen sensor on or off (the other one is always off) and restart the count
+bool applySensor(int type, bool on) {
+  bool ok = true;
+  gpio_intr_disable(ch[CH_TCRT].pin);
+  if (qreRun) {
+    qreRun = false;
+    for (int i = 0; i < 40 && !qreIdle; i++) delay(5);   // let the task finish its block
+    adc_continuous_stop(qreAdc);
+  }
+  portENTER_CRITICAL(&mux);
+  sensorType = type;
+  sensorOn = on;
+  if (on) { ch[CH_TCRT].head = 0; ch[CH_TCRT].lastPeriod = 0; }
+  ch[CH_TCRT].paused = false;
+  portEXIT_CRITICAL(&mux);
+  if (!on) return true;
+  if (type == SENS_TCRT) {
+    gpio_intr_enable(ch[CH_TCRT].pin);
+  } else {
+    ok = qreBegin();
+    if (ok) {
+      qreDone = 0;
+      qreBlack = 0;
+      qreWhite = 0;
+      qreRestart = true;
+      adc_continuous_flush_pool(qreAdc);
+      ok = adc_continuous_start(qreAdc) == ESP_OK;
+      qreRun = ok;
+    }
+    if (!ok) Serial.println("QRE1113 input could not start");
+  }
+  return ok;
+}
+
+void setSensor(bool on) {
+  if (on != sensorOn) applySensor(sensorType, on);
+}
+
+// Page picked a sensor: v = 0 TCRT5000, 1 QRE1113
+void handleSensorType() {
+  int v = server.arg("v").toInt() == 1 ? SENS_QRE : SENS_TCRT;
+  bool ok = applySensor(v, true);
+  if (!ok) { v = SENS_TCRT; applySensor(v, true); }
+  prefs.putInt("sens", v);
+  server.send(ok ? 200 : 500, "text/plain", ok ? "ok" : "QRE1113 input could not start");
 }
 
 // ---------------------------------------------------------
@@ -418,6 +644,125 @@ void handleWifi() {
 }
 
 // ---------------------------------------------------------
+// INA219 used as a voltmeter: bus voltage register, 4 mV steps
+bool inaRead(uint8_t reg, uint16_t& v) {
+  Wire.beginTransmission(INA_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)INA_ADDR, 2) != 2) return false;
+  v = ((uint16_t)Wire.read() << 8) | Wire.read();
+  return true;
+}
+void inaBegin() {
+  Wire.begin(INA_SDA, INA_SCL, 100000);
+  Wire.setTimeOut(5);
+  uint16_t v;
+  inaOk = inaRead(0x00, v);
+  Serial.println(inaOk ? "INA219 found: volts on" : "No INA219 (volts off)");
+}
+void inaPoll() {
+  static uint32_t last = 0, miss = 0, retry = 0;
+  uint32_t ms = millis();
+  if (!inaOk) {                             // plugged in later? look again every 5 s
+    if (ms - retry > 5000) { retry = ms; uint16_t v; inaOk = inaRead(0x00, v); miss = 0; }
+    return;
+  }
+  if (ms - last < 50) return;
+  last = ms;
+  uint16_t v;
+  if (!inaRead(0x02, v)) { if (++miss > 10) { inaOk = false; volts = -1; } return; }
+  miss = 0;
+  float now = (v >> 3) * 0.004f;
+  volts = volts < 0 ? now : volts + (now - volts) * 0.3f;
+}
+
+// ---------------------------------------------------------
+// Update over WiFi. The new program goes into the spare slot, so the running one is
+// untouched until the whole file has arrived and passed its checksum. After the
+// restart the new program is on trial: if it crashes before it has run for 15 s,
+// the board goes back to the old one.
+String otaError;
+bool otaStarted = false, otaDone = false, otaTrial = false, otaPaused = false, otaWasOn = true;
+uint32_t otaTrialAt = 0;
+
+bool verifyRollbackLater() { return true; }   // tells the ESP32 core we confirm the new program ourselves
+
+void checkTrial() {
+  esp_ota_img_states_t st;
+  otaTrial = esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK &&
+             st == ESP_OTA_IMG_PENDING_VERIFY;
+  otaTrialAt = millis();
+}
+
+// "build time,slot name,on trial,slot size"
+void handleVer() {
+  const esp_partition_t* run = esp_ota_get_running_partition();
+  const esp_partition_t* next = esp_ota_get_next_update_partition(NULL);
+  uint32_t room = (next && next != run) ? next->size : 0;
+  server.send(200, "text/plain", String(__DATE__ " " __TIME__) + "," + run->label + "," +
+              (otaTrial ? "1" : "0") + "," + String(room));
+}
+
+// Is this the start of an ESP32-S3 program? (not a bootloader, merged or unrelated file)
+bool looksLikeProgram(const uint8_t* b, size_t n) {
+  return n >= 36 && b[0] == 0xE9 && b[12] == 9 && b[13] == 0 &&
+         b[32] == 0x32 && b[33] == 0x54 && b[34] == 0xCD && b[35] == 0xAB;
+}
+
+// Update failed: put the sensor back the way it was
+void otaResume() {
+  if (otaStarted) Update.abort();
+  otaStarted = false;
+  if (otaPaused) applySensor(sensorType, otaWasOn);
+  otaPaused = false;
+}
+
+// Called for each piece of the file as it arrives
+void handleUpdateData() {
+  HTTPUpload& up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    otaError = "";
+    otaStarted = otaDone = false;
+    if (server.header("X-Update-Pass") != UPDATE_PASS) otaError = "Wrong update password";
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (otaError.length()) return;
+    if (!otaStarted) {
+      if (!looksLikeProgram(up.buf, up.currentSize)) {
+        otaError = "That is not a program for this board. Choose the file ending in .ino.bin";
+        return;
+      }
+      stopLog();
+      otaWasOn = sensorOn;
+      otaPaused = true;
+      applySensor(sensorType, false);              // nothing else running during the update
+      if (!Update.begin(UPDATE_SIZE_UNKNOWN)) { otaError = Update.errorString(); return; }
+      otaStarted = true;
+    }
+    if (Update.write(up.buf, up.currentSize) != up.currentSize) otaError = Update.errorString();
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (otaError.length()) return;
+    if (!otaStarted) otaError = "The file is empty";
+    else if (Update.end(true)) otaDone = true;     // checks the whole file, then selects it
+    else otaError = Update.errorString();
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    otaError = "Upload interrupted";
+    otaResume();
+  }
+}
+
+// Called once the whole request is in
+void handleUpdateEnd() {
+  if (otaDone) {
+    otaDone = false;
+    server.send(200, "text/plain", "ok");
+    delay(800);
+    ESP.restart();
+  }
+  otaResume();
+  server.send(400, "text/plain", otaError.length() ? otaError : String("No file received"));
+}
+
+// ---------------------------------------------------------
 // Server-Sent Events on port 81 (hand-rolled, no libraries)
 void acceptClients() {
   WiFiClient c = sseServer.available();
@@ -510,19 +855,6 @@ canvas{width:100%;height:180px;display:block}
 small{color:var(--mut);display:block;margin-top:8px}
 section{margin-top:10px}
 #warn{display:none;border-color:var(--bad);color:var(--bad);font-weight:600}
-.tree{display:flex;flex-direction:column;align-items:center;gap:6px;padding:8px 10px;background:#05070a;border:1px solid var(--line);border-radius:10px}
-.tree i{display:block;border-radius:50%;background:#1d242e}
-.tree .s{width:12px;height:12px}
-.tree .a,.tree .g{width:28px;height:28px}
-.tree .r{width:18px;height:18px}
-.tree .s.on{background:#dfe6ee;box-shadow:0 0 8px #dfe6ee}
-.tree .a.on{background:#ffb020;box-shadow:0 0 14px #ffb020}
-.tree .g.on{background:#3ddc97;box-shadow:0 0 14px #3ddc97}
-.tree .r.on{background:#ff5c5c;box-shadow:0 0 14px #ff5c5c}
-.slip{max-width:340px;margin:14px auto 0;padding:12px 16px;background:#f3efe3;color:#1b1b1b;border-radius:4px;font:14px/1.7 ui-monospace,Menlo,Consolas,monospace}
-.slip div{display:flex;justify-content:space-between;gap:12px}
-.slip .sh{display:block;text-align:center;letter-spacing:3px;margin-bottom:4px}
-.slip hr{border:0;border-top:1px dashed #777;margin:6px 0}
 #viewLab .pills{display:flex;gap:6px;flex-wrap:wrap}
 #viewLab .pill{padding:2px 9px;border-radius:99px;font-size:12px;border:1px solid var(--line);color:var(--mu);font-variant-numeric:tabular-nums}
 #viewLab .pill.on{color:var(--ok);border-color:#2f6f3a}
@@ -577,7 +909,7 @@ section{margin-top:10px}
 </style></head><body>
 <header>
   <h1 data-i="title">People's Toolkit Mega</h1>
-  <div style="display:flex;align-items:center;gap:6px"><span id="dot" class="dot"></span><button id="sens" class="on">Sensor ON</button></div>
+  <div style="display:flex;align-items:center;gap:6px"><b id="volt" style="display:none;font-variant-numeric:tabular-nums;color:var(--wa)"></b><span id="dot" class="dot"></span><button id="sens" class="on">Sensor ON</button></div>
 </header>
 <div class="tabs" id="modes" style="margin-bottom:10px">
   <button data-m="speed" data-i="mSpeed">Speed tester</button><button data-m="tach" data-i="mTach">Motor RPM</button><button data-m="lab" data-i="mLab">Motor lab</button>
@@ -605,6 +937,14 @@ section{margin-top:10px}
 <section class="card"><label data-i="lChart">Speed, last 10 s</label><canvas id="chart"></canvas></section>
 
 <section class="card">
+  <div class="row" style="margin-bottom:0">
+    <div><label for="selSens">Sensor</label><select id="selSens"><option value="0">TCRT5000 (GPIO5)</option><option value="1">QRE1113 (GPIO4)</option></select></div>
+    <div id="sigBox" style="display:none"><label>Line signal</label><b id="sig" style="font-size:16px">--</b></div>
+  </div>
+  <small id="sigTip" style="display:none">Mount the QRE1113 1 to 3 mm from the tire and roll the white line past it. It learns the black and white levels by itself. If the signal is weak, move it closer or shade it from sunlight. This choice applies to all three tabs.</small>
+</section>
+
+<section class="card">
   <div class="row">
     <div><label data-i="lOD">Tire OD (mm)</label>
       <select id="selOD"></select>
@@ -625,34 +965,6 @@ section{margin-top:10px}
     </div>
   </div>
   <small data-i="nSpeed">Speed is the free-spinning tire speed (OD x tire RPM), not on-track speed under load. Measure your real OD with calipers. Changing OD, gearing or line count resets the run.</small>
-</section>
-
-<section class="card">
-  <label data-i="lRace">Drag race</label>
-  <div class="row">
-    <div><input id="rRoom" placeholder="Room code (online)" maxlength="8"></div>
-    <div><input id="rName" placeholder="Your name" maxlength="16"></div>
-  </div>
-  <div class="row">
-    <div><label>Distance (1/32 scale)</label><select id="rTgt"><option value="0.57">60 ft (0.57 m)</option><option value="6.29">1/8 mile (6.29 m)</option><option value="12.57" selected>1/4 mile (12.57 m)</option><option value="10">10 m</option><option value="20">20 m</option><option value="30">30 m</option><option value="50">50 m</option><option value="100">100 m</option><option value="custom">Custom</option></select></div>
-    <div><label>Dial-in time (s)</label><input id="rDial" type="number" step="0.001" min="0.3" max="120" placeholder="optional"></div>
-  </div>
-  <input id="rLen" type="number" step="0.01" min="0.5" max="200" placeholder="Run length in metres (0.5 to 200)" style="display:none;width:100%;margin-bottom:10px">
-  <div class="row">
-    <div><label>Starting lights</label><select id="rTreeSel"><option value="sport">Sportsman tree</option><option value="pro">Pro tree</option></select></div>
-    <div><label>Stage roll (white lines)</label><select id="rStgK"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></div>
-  </div>
-  <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="rBr" style="width:auto"> Dial your own online: the slower dial leaves first</label>
-  <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="rSnd" style="width:auto"> Sound</label>
-  <div class="row" style="margin-top:8px">
-    <div><button id="rBtn">Join</button></div>
-    <div><button id="rStart">Start</button></div>
-    <div><button id="rSolo">Solo pass</button></div>
-  </div>
-  <div id="rStat" style="font-weight:600;margin:8px 0">Not connected</div>
-  <div style="display:flex;gap:14px"><div id="rTree"></div><div id="rList" style="flex:1"></div></div>
-  <div id="rSlip"></div>
-  <small data-i="nRace">Solo pass works anywhere. Online racing needs a room code and a WiFi network with internet. Stop the wheel, press Start (or Solo pass), then roll it to the first white line (pre-stage) and on to the next (stage). When everyone is staged the lights start. Leaving the line before your green is a red light. Times are measured by the board from the white-line pulses, so use several white lines for finer reaction and elapsed times. Distance is tyre OD x revolutions from the settings above, scaled 1/32: 60 ft is 0.57 m, 1/8 mile 6.29 m, 1/4 mile 12.57 m. Dial your own: everyone enters a dial-in time, the slower dial leaves first, and running quicker than your dial is a breakout.</small>
 </section>
 
 <section class="card">
@@ -789,10 +1101,10 @@ section{margin-top:10px}
 </section>
 
 <section class="card wide" id="m_biCard">
-  <h2>Break-in coach · self-learning model</h2>
+  <h2>Break-in coach · fuzzy logic and self-learning model</h2>
   <div class="grid2" style="grid-template-columns:repeat(auto-fit,minmax(250px,1fr))">
     <div>
-      <p class="note">Use a steady low voltage (a bench power supply is ideal here). The coach times each run, watches for heat (rpm falling while running), measures friction on every coast-down, and learns the bedding-in curve to tell you when the motor is done.</p>
+      <p class="note">An INA219 on GPIO9/18 adds supply volts: each run is saved with its voltage and the rpm is corrected to the first run's voltage. Runs shorter than 20 s are kept but not learned from. Use a steady low voltage (a bench power supply is ideal here). With the smart coach on, your run and rest times are only the starting point: it lengthens or shortens them from how the motor behaves, tells you why, and warns you if friction or roughness jumps. The coach times each run, watches for heat (rpm falling while running), measures friction on every coast-down, and learns the bedding-in curve to tell you when the motor is done.</p>
       <div class="grid2">
         <label>Motor name<input id="m_biName" placeholder="e.g. Motor B #2"></label>
         <label>Voltage (note)<input id="m_biVolt" placeholder="e.g. 1.5 V"></label>
@@ -802,6 +1114,7 @@ section{margin-top:10px}
         <label>Done when gain over 3 cycles &lt; %<input id="m_biDone" type="number" step="0.05" min="0.05" max="5" value="0.3"></label>
       </div>
       <div class="row">
+        <label style="display:flex;gap:5px;align-items:center;color:var(--tx)"><input type="checkbox" id="m_biFz" checked style="width:auto"> smart coach (adjusts run and rest)</label>
         <label style="display:flex;gap:5px;align-items:center;color:var(--tx)"><input type="checkbox" id="m_biAlt" checked style="width:auto"> alternate FWD / REV</label>
         <label style="display:flex;gap:5px;align-items:center;color:var(--tx)"><input type="checkbox" id="m_biSnd" checked style="width:auto"> sound + vibrate</label>
       </div>
@@ -823,11 +1136,16 @@ section{margin-top:10px}
         <div><b id="m_biPred">—</b><span>Predicted final rpm</span></div>
         <div><b id="m_biFric">—</b><span>Friction trend</span></div>
         <div><b id="m_biFit">—</b><span>Model fit (R²)</span></div>
+        <div><b id="m_biNext">—</b><span>Next run / rest, s</span></div>
+        <div><b id="m_biConf">—</b><span>Sure it is finished</span></div>
+        <div><b id="m_biWob">—</b><span>Speed wobble, turn to turn</span></div>
+        <div><b id="m_biV">—</b><span>Supply volts (start → now)</span></div>
       </div>
+      <div id="m_biWhy" class="note"></div>
     </div>
   </div>
   <canvas id="m_cBi"></canvas>
-  <div class="tw" style="margin-top:8px"><table id="m_biTab"><thead><tr><th>#</th><th>Dir</th><th>Run s</th><th>Settled rpm</th><th>Δ vs first %</th><th>Heat %/min</th><th>Friction mN·m</th><th>Cool s</th><th>Coach</th></tr></thead><tbody></tbody></table></div>
+  <div class="tw" style="margin-top:8px"><table id="m_biTab"><thead><tr><th>#</th><th>Dir</th><th>Run s</th><th>Volts</th><th>Settled rpm</th><th>Δ vs first %</th><th>Heat %/min</th><th>Friction mN·m</th><th>Wobble %</th><th>Cool s</th><th>Coach</th></tr></thead><tbody></tbody></table></div>
 </section>
 
 <section class="card wide">
@@ -885,10 +1203,23 @@ section{margin-top:10px}
 </section>
 
 
+<section class="card">
+  <h2>Update over WiFi</h2>
+  <p class="note" id="m_upVer">Program: --</p>
+  <div class="grid2">
+    <label>Program file (.ino.bin)<input id="m_upFile" type="file" accept=".bin,application/octet-stream"></label>
+    <label>Update password<input id="m_upPass" type="password" autocomplete="off"></label>
+  </div>
+  <div class="row"><button id="m_bUp" class="pri">Update board</button></div>
+  <div id="m_upBar" style="display:none;height:8px;background:var(--bg);border-radius:4px;overflow:hidden"><div id="m_upFill" style="height:8px;width:0;background:var(--ok)"></div></div>
+  <div id="m_upMsg" style="font-weight:600;margin:8px 0"></div>
+  <p class="note">In the Arduino IDE: Sketch, Export Compiled Binary, then Sketch, Show Sketch Folder. Look in the build folder for the file ending in .ino.bin (not bootloader, partitions or merged). Stop the motor and keep the board powered until this says it is finished. Your settings and history are kept.</p>
+</section>
+
 <div id="m_toast"></div>
 </div>
 
-<small style="text-align:center;margin:16px 0 8px">People's Toolkit Mega v2.0 &middot; free and open source &middot; written with AI and inputs by Pappagallo Labo</small>
+<small style="text-align:center;margin:16px 0 8px">People's Toolkit Mega v2.2 &middot; free and open source &middot; written with AI and inputs by Pappagallo Labo</small>
 
 <script>
 const $=id=>document.getElementById(id);
@@ -908,7 +1239,6 @@ lTrpm:'Motor RPM',lTpk:'Peak RPM',lThz:'Pulse rate',lTchart:'RPM, last 10 s',lPp
 nTach:'Put one strip of white tape (or an evenly spaced set) on the motor shaft, point the sensor at it and set the pulses per revolution. The log is saved on the board (t_ms,rpm at 100 Hz), so a WiFi dropout can\'t lose data. Starting a new log overwrites the saved one.',
 logStart:'Start log',logStop:'Stop log',lsNoFs:'Flash storage unavailable: pick a partition scheme that includes storage',lsRec:'REC',lsRows:'rows',lsFull:'Log stopped: flash full',lsSaved:'Idle · saved log',lsNone:'Idle · no log saved',
 cOver:'Starting a new log overwrites the saved one. Continue?',cDel:'Delete the saved log?',
-lRace:'Drag race',nRace:'Solo pass works anywhere. Online racing needs a room code and a WiFi network with internet. Stop the wheel, press Start (or Solo pass), then roll it to the first white line (pre-stage) and on to the next (stage). When everyone is staged the lights start. Leaving the line before your green is a red light. Times are measured by the board from the white-line pulses, so use several white lines for finer reaction and elapsed times. Distance is tyre OD x revolutions from the settings above, scaled 1/32: 60 ft is 0.57 m, 1/8 mile 6.29 m, 1/4 mile 12.57 m. Dial your own: everyone enters a dial-in time, the slower dial leaves first, and running quicker than your dial is a breakout.',
 lFt:'Torque test (motor on a stand with a flywheel on the shaft, sensor on the flywheel mark)',lFMass:'Flywheel mass (g)',lFDia:'Flywheel diameter (mm)',lXm:'Extra weight on shaft (g)',lXd:'Extra part diameter (mm)',lInert:'Total inertia',
 fIdle:'Enter the flywheel details, press Arm, then power the motor',
 nFt:'Uses the pulses per revolution set above. Torque = flywheel inertia x how fast it spins up. Weigh the flywheel and measure its diameter with calipers. Put a coupling or any other part on the shaft under Extra weight. Pick a flywheel that takes about 1 to 3 seconds to reach full speed. The motor\'s own rotor and friction are not counted, so treat the result as a guide for comparing motors on the same setup. Raise the calibration factor only if you know the true torque of a reference motor. 1 mN·m = 1000 µN·m.'},};
@@ -984,6 +1314,22 @@ $('csv').onclick=()=>dl(`toolkit_${cfg.od}mm_${cfg.gear}to1.csv`,
 
 $('sens').onclick=()=>fetch('/sensor?on='+(sensorOn?0:1)).catch(()=>{});
 
+let sensT=-1,sensBusy=0;
+$('selSens').onchange=()=>{
+  sensBusy=Date.now()+1500;
+  fetch('/senstype?v='+$('selSens').value).then(r=>{if(!r.ok)r.text().then(alert)}).catch(()=>{}).then(()=>{sensBusy=Date.now()+300});
+};
+function sensTick(d){
+  if(d.s===undefined)return;
+  if(d.s!==sensT&&Date.now()>sensBusy){sensT=d.s;$('selSens').value=String(d.s)}
+  const q=d.s===1;
+  $('sigBox').style.display=$('sigTip').style.display=q?'':'none';
+  if(!q)return;
+  const pc=Math.round((d.b-d.l)/40.95),e=$('sig');
+  e.textContent=!sensorOn?'Sensor off':pc<8?'No line seen. Roll the tire':(pc<25?'Weak ':'Good ')+pc+'%';
+  e.style.color=!sensorOn||pc<8?'':pc<25?'#ffb020':'#3ddc97';
+}
+
 function calc(hz){
   const rps=hz/cfg.lines, circ=Math.PI*cfg.od/1000;
   return {hz,rpm:rps*60,v:rps*circ,motor:rps*60*cfg.gear};
@@ -1039,274 +1385,27 @@ es.onmessage=e=>{
   let d;try{d=JSON.parse(e.data)}catch(err){return}
   lastMsg=Date.now();$('dot').classList.add('ok');
   lastN=d.n;lastT=d.t;
-  const bt=(d.t-(bt0===null?(bt0=d.t):bt0))>>>0,wn=performance.now();       // board ms since the first message
-  if(offMin===null||wn-bt<offMin)offMin=wn-bt;                                // page clock minus board clock, least delayed message
   d.ts=(d.p||[]).map(tqTsec);                                                 // pulse times in seconds, counted once
-  d.pw=(d.p||[]).map(m=>offMin+bt-((d.t*1000-m)|0)/1000);                    // pulse times on the page clock (ms)
   if(d.n<nZero)nZero=0;                       // sensor was restarted
   sensorOn=!!d.on;
   const b=$('sens');b.textContent=sensorOn?T('sOn'):T('sOff');b.className=sensorOn?'on':'off';
   if(d.w!==undefined){const tw=+d.w;if(lastTrips!==null&&tw>lastTrips)warnUntil=Date.now()+4000;lastTrips=tw}
   $('warn').style.display=Date.now()<warnUntil?'block':'none';
+  sensTick(d);
+  {const v=+d.v,e=$('volt');window.boardV=v>0.05?v:NaN;e.style.display=v>=0?'':'none';if(v>=0)e.textContent=v.toFixed(2)+' V';}
   const c=calc(sensorOn?d.hz:0);lastC=c;
   if(c.v>peakV)peakV=c.v;
   if(c.motor>peakM)peakM=c.motor;
   hist.push(c.v);if(hist.length>HIST)hist.shift();
   if(log.length<MAXLOG)log.push([(d.t-tRef)/1000,c.hz,c.rpm,c.v*3.6,c.motor]);
   if(cfg.mode==='speed'){render(c);draw()}
-  raceTick(d,c);tqTick(d);tachTick(d);
+  tqTick(d);tachTick(d);
   if(window.labTick)window.labTick(d);
 };
 setInterval(()=>{if(Date.now()-lastMsg>1500)$('dot').classList.remove('ok')},500);
 window.addEventListener('resize',()=>{draw();tqDraw();tDraw()});
 
-// ---- Drag race: staging beams, Christmas tree, time slip, online room and solo pass ----
-const SCALE=32,FT=0.3048;
-const MK=[60*FT/SCALE,660*FT/SCALE,1320*FT/SCALE];       // 60 ft, 1/8 mile, 1/4 mile at 1/32 scale (metres)
-const MPH=SCALE*2.23694;                                  // model speed in m/s to scale mph
-const nn=x=>Number(x)||0;
 const esc=x=>String(x).replace(/[&<>\x22\x27]/g,c=>'&#'+c.charCodeAt(0)+';');
-const rc=loadJ('ptk_race',{room:'',name:'',dial:'',tgt:'12.57',tree:'sport',k:1,br:0,snd:1});
-const rcSave=()=>saveJ('ptk_race',rc);
-let rws=null,rWant=false,rs={phase:'lobby',players:[]},rPh='lobby',ac=null,rHost='',rNet=0,rMe='',pStp=0,rSent=0;
-let rNote='',rNoteT=0,bt0=null,offMin=null;
-const RB={on:false,st:0,k:0,n:0,t0:0,t0pw:0,G:0,gotG:false,fin:false,foul:false,rt:0,mk:[0,0,0],et:0,vf:0,tl:[],sent:false,target:12.57};
-const lineGap=()=>Math.PI*cfg.od/1000/cfg.lines;          // metres between two white lines
-const stageK=()=>parseInt($('rStgK').value)||1;
-const solo={on:false,tm:[],p:null,tree:'sport',target:12.57,hold:false,winner:'',last:0};
-
-$('rRoom').value=rc.room;$('rName').value=rc.name;$('rDial').value=rc.dial;
-$('rTgt').value=rc.tgt;if(!$('rTgt').value)$('rTgt').value='12.57';
-$('rLen').style.display=$('rTgt').value==='custom'?'':'none';
-$('rTreeSel').value=rc.tree;$('rStgK').value=String(rc.k);$('rBr').checked=!!rc.br;$('rSnd').checked=!!rc.snd;
-$('rRoom').onchange=()=>{rc.room=$('rRoom').value;rcSave()};
-$('rName').onchange=()=>{rc.name=$('rName').value;rcSave()};
-$('rTgt').onchange=()=>{rc.tgt=$('rTgt').value;rcSave();$('rLen').style.display=$('rTgt').value==='custom'?'':'none'};
-$('rTreeSel').onchange=()=>{rc.tree=$('rTreeSel').value;rcSave()};
-$('rStgK').onchange=()=>{rc.k=stageK();rcSave()};
-$('rBr').onchange=()=>{rc.br=$('rBr').checked?1:0;rcSave()};
-$('rSnd').onchange=()=>{rc.snd=$('rSnd').checked?1:0;rcSave()};
-$('rDial').onchange=()=>{rc.dial=$('rDial').value;rcSave();if(rws&&rws.readyState===1)rSend({t:'dial',v:nn($('rDial').value)})};
-
-function tgName(t){
-  const near=(a,b)=>Math.abs(a-b)<0.03;
-  if(near(t,MK[0]))return '60 ft';
-  if(near(t,MK[1]))return '1/8 mile';
-  if(near(t,MK[2]))return '1/4 mile';
-  return t+' m';
-}
-function raceLen(){
-  const v=$('rTgt').value;
-  return v==='custom'?Math.max(0.5,Math.min(200,parseFloat($('rLen').value)||12.57)):+v;
-}
-function audio(){try{if(!ac)ac=new(window.AudioContext||window.webkitAudioContext)();if(ac.state==='suspended')ac.resume()}catch(e){}}
-function beep(f,ms){
-  if(!ac||!$('rSnd').checked)return;
-  const o=ac.createOscillator(),g=ac.createGain();
-  o.frequency.value=f;g.gain.value=0.15;o.connect(g);g.connect(ac.destination);
-  o.start();o.stop(ac.currentTime+ms/1000);
-}
-function rSay(msg){rNote=msg;rNoteT=Date.now()+5000;$('rStat').textContent=msg}
-function rSend(o){
-  if(solo.on){soloRecv(o);return}
-  if(rws&&rws.readyState===1)rws.send(JSON.stringify(o));
-}
-
-// ---- staging beams and timing on the board, driven by white-line pulses ----
-//   pre-stage = first white line seen, stage = the next line(s), then the board holds still.
-//   Distance 0 is the stage line. The first line after that is the rollout: reaction time and
-//   elapsed time both stop or start there, like the beam being cleared on a real strip.
-function rbReset(m){
-  Object.assign(RB,{on:true,st:0,k:0,n:0,t0:0,t0pw:0,G:0,gotG:false,fin:false,foul:false,rt:0,mk:[0,0,0],et:0,vf:0,tl:[],sent:false,target:nn(m.target)||12.57});
-}
-function rPulse(ts,pw){
-  if(!RB.on||RB.fin)return;
-  if(RB.st<2){
-    RB.k++;RB.st=RB.k>=1+stageK()?2:1;
-    if(RB.st===2)RB.tl=[[0,ts]];
-    return;
-  }
-  const g=lineGap();
-  RB.n++;
-  const dist=RB.n*g,prevD=(RB.n-1)*g,prevT=RB.tl[RB.tl.length-1][1];
-  RB.tl.push([RB.n,ts]);if(RB.tl.length>6)RB.tl.shift();
-  const reach=m=>RB.n===1?ts:prevT+(m-prevD)/(dist-prevD)*(ts-prevT);   // time the car reached distance m
-  if(RB.n===1){
-    RB.t0=ts;RB.t0pw=pw;
-    if(RB.gotG){RB.rt=(pw-RB.G)/1000;if(RB.rt<0)RB.foul=true}else RB.foul=true;   // left before green
-  }
-  MK.forEach((m,i)=>{
-    if(!RB.mk[i]&&m<RB.target-0.03&&dist>=m)RB.mk[i]=Math.max(0.0001,reach(m)-RB.t0);
-  });
-  if(dist>=RB.target){
-    RB.et=Math.max(0.0001,reach(RB.target)-RB.t0);
-    const a=RB.tl[0];                                      // speed over the last few lines
-    RB.vf=ts>a[1]?(RB.n-a[0])*g/(ts-a[1]):0;
-    RB.fin=true;
-  }
-}
-function raceTick(d,c){
-  (d.ts||[]).forEach((t,i)=>rPulse(t,d.pw[i]));
-  if(!RB.on)return;
-  const r4=x=>Math.round(x*10000)/10000;
-  if(RB.fin){
-    if(!RB.sent){RB.sent=true;rSend({t:'slip',rt:r4(RB.rt),et:r4(RB.et),mk:RB.mk.map(r4),vf:r4(RB.vf),f:RB.foul?1:0})}
-    return;
-  }
-  if(Date.now()-rSent<50)return;
-  rSent=Date.now();
-  rSend({t:'p',s:RB.st,d:r4(RB.n*lineGap()),v:r4(c.v),f:RB.foul?1:0});
-}
-
-// ---- state from the server (online) or from the local referee (solo pass) ----
-function onState(m){
-  rs=m;
-  const me=(m.players||[]).find(p=>p.name===rMe);
-  if(m.phase==='stage'&&rPh!=='stage'&&me){rbReset(m);pStp=0}
-  if(m.phase==='lobby'||m.phase==='done')RB.on=false;
-  if(me&&RB.on&&me.stp===4&&!RB.gotG&&m.phase!=='stage'){
-    RB.gotG=true;RB.G=performance.now();
-    if(RB.n>=1){RB.rt=(RB.t0pw-RB.G)/1000;RB.foul=true}
-  }
-  if(me&&me.stp!==pStp){
-    if(me.stp>=1&&me.stp<=3)beep(660,120);
-    if(me.stp===4)beep(1000,450);
-    pStp=me.stp;
-  }
-  rPh=m.phase;
-  rDraw();
-}
-function treeHTML(me,ph){
-  const o=x=>x?' on':'',act=ph==='count'||ph==='running',stg=ph==='stage'||act;
-  const st=me&&stg?me.st:0,sp=me&&act?me.stp:0;
-  return '<div class="tree"><i class="s'+o(st>=1)+'"></i><i class="s'+o(st>=2)+'"></i>'+
-    [1,2,3].map(k=>'<i class="a'+o(sp>=k&&sp<4)+'"></i>').join('')+
-    '<i class="g'+o(sp===4)+'"></i><i class="r'+o(me&&me.foul&&(act||ph==='done'))+'"></i></div>';
-}
-function slipHTML(m,me){
-  const row=(a,b)=>'<div><span>'+a+'</span><b>'+b+'</b></div>',f3=x=>nn(x).toFixed(3),mk=me.mk||[0,0,0];
-  let h=row('NAME',esc(me.name))+row('LANE',solo.on?'SOLO':esc(m.room||''))+row('DISTANCE',tgName(nn(m.target)))+'<hr>';
-  if(nn(me.dial))h+=row('DIAL-IN',f3(me.dial));
-  h+=row('R/T',(nn(me.rt)<0?'-':'')+f3(Math.abs(nn(me.rt))));
-  if(nn(mk[0]))h+=row('60 FT',f3(mk[0]));
-  if(nn(mk[1]))h+=row('1/8 MILE',f3(mk[1]));
-  if(nn(mk[2]))h+=row('1/4 MILE',f3(mk[2]));
-  h+=row('E.T.',nn(me.et)?f3(me.et):'---');
-  if(nn(me.vf))h+=row('SPEED',(nn(me.vf)*3.6).toFixed(1)+' km/h')+row('SCALE MPH',(nn(me.vf)*MPH).toFixed(1));
-  if(nn(me.dial)&&nn(me.et))h+=row('DELTA',(me.et-me.dial>=0?'+':'')+(me.et-me.dial).toFixed(3));
-  const res=me.foul?'RED LIGHT':solo.on?(me.bo?'BREAKOUT':'CLEAN PASS'):m.winner===me.name?(me.bo?'WIN (BREAKOUT)':'WIN'):me.bo?'BREAKOUT':'LOSS';
-  return '<div class="slip"><b class="sh">TIME SLIP</b>'+h+'<hr>'+row('RESULT',res)+'</div>';
-}
-function rDraw(){
-  const m=rs,ph=m.phase,tg=nn(m.target)||12.57,me=(m.players||[]).find(p=>p.name===rMe)||null;
-  let t;
-  if(ph==='stage')t=!me?'Staging':me.st>=2?'Staged. Hold still':me.st===1?'Pre-stage. Roll to the next white line':'Roll the wheel to the first white line';
-  else if(ph==='count')t=me&&me.stp===0?'Wait for your tree...':'Get ready...';
-  else if(ph==='running')t=me&&me.stp<4?'Wait for your tree...':'GO!';
-  else if(ph==='done')t=solo.on?(me&&me.foul?'Red light':me&&me.bo?'Breakout':'Pass complete'):(m.winner?'Winner: '+esc(m.winner):'No winner');
-  else t=rWant?'Lobby':'Not connected';
-  const kind=ph==='lobby'?'':' - '+tgName(tg)+(m.mode==='dial'?' - dial your own':'');
-  $('rStat').innerHTML=(Date.now()<rNoteT?esc(rNote)+'<br>':'')+t+kind;
-  $('rTree').innerHTML=treeHTML(me,ph);
-  $('rList').innerHTML=(m.players||[]).map((p,i)=>{
-    let r;
-    if(p.foul)r='<b style="color:#ff5c5c">RED LIGHT</b>';
-    else if(p.bo)r='<b style="color:#ffb020">BREAKOUT</b>';
-    else if(nn(p.et))r='<b>'+nn(p.et).toFixed(3)+' s</b>';
-    else if(ph==='stage')r='<b>'+(p.st>=2?'Staged':p.st===1?'Pre-stage':'Rolling in')+'</b>';
-    else r='<b>'+nn(p.d).toFixed(1)+' m</b>';
-    const s=nn(p.et)?'<small style="margin:0">RT '+nn(p.rt).toFixed(3)+' | ET '+nn(p.et).toFixed(3)+' | '+(nn(p.vf)*3.6).toFixed(1)+' km/h</small>':'';
-    return `<div style="margin-top:8px;display:flex;justify-content:space-between"><span>${i+1}. ${esc(p.name)}</span>${r}</div><div style="height:6px;background:#2a323e;border-radius:3px"><div style="height:6px;border-radius:3px;background:#3ddc97;width:${Math.min(100,nn(p.d)/tg*100)}%"></div></div>${s}`;
-  }).join('');
-  $('rSlip').innerHTML=ph==='done'&&me?slipHTML(m,me):'';
-}
-
-// ---- online room ----
-async function rConnect(){
-  const room=$('rRoom').value.trim().toUpperCase().replace(/[^A-Z0-9]/g,''),name=$('rName').value.trim();
-  $('rRoom').value=room;
-  if(!room){rSay('Enter a room code (letters and numbers)');rWant=false;return}
-  if(!rHost){try{const c=(await (await fetch('/cfg')).text()).trim().split(',');rHost=c[0];rNet=+c[1]}catch(e){}}
-  if(!rNet){rSay('The board is on its own network. Put it on a WiFi or hotspot with internet to race online, or use Solo pass.');rWant=false;return}
-  if(!rHost||rHost.indexOf('YOUR-')===0){rSay('Set RACE_HOST in the program first.');rWant=false;return}
-  rc.room=room;rc.name=name;rcSave();
-  rWant=true;
-  rws=new WebSocket('wss://'+rHost+'/ws');
-  rws.onopen=()=>{rws.send(JSON.stringify({t:'join',room,name,dial:nn($('rDial').value)}));$('rBtn').textContent='Leave'};
-  rws.onmessage=e=>{
-    let m;try{m=JSON.parse(e.data)}catch(err){return}
-    if(m.t==='hi')rMe=m.name;
-    if(m.t==='state')onState(m);
-    if(m.t==='note'||m.t==='err')rSay(String(m.msg||'Error'));
-  };
-  rws.onclose=ev=>{
-    if(rWant&&ev.code<4000){$('rStat').textContent='Connecting (a free server can take about a minute to wake)...';setTimeout(rConnect,5000)}
-    else{rWant=false;$('rBtn').textContent='Join'}
-  };
-}
-function rLeave(){
-  rWant=false;if(rws)rws.close();RB.on=false;rs={phase:'lobby',players:[]};rPh='lobby';
-  $('rBtn').textContent='Join';$('rStat').textContent='Not connected';$('rList').innerHTML='';$('rTree').innerHTML='';$('rSlip').innerHTML='';
-}
-$('rBtn').onclick=()=>{
-  audio();
-  if(solo.on)soloStop();
-  if(rWant)rLeave();else rConnect();
-};
-$('rStart').onclick=()=>{
-  audio();
-  if(rws&&rws.readyState===1)rSend({t:'start',target:raceLen(),dial:$('rBr').checked?1:0,tree:$('rTreeSel').value});
-};
-
-// ---- solo pass: a local referee, no internet needed ----
-function soloClear(){solo.tm.forEach(clearTimeout);solo.tm=[]}
-function soloStop(){soloClear();solo.on=false;RB.on=false;rs={phase:'lobby',players:[]};rPh='lobby';rDraw()}
-function soloPush(ph){
-  onState({t:'state',room:'SOLO',phase:ph,target:solo.target,mode:'heads',tree:solo.tree,winner:solo.winner,players:[Object.assign({},solo.p)]});
-}
-function soloBegin(){
-  soloClear();solo.on=true;solo.hold=false;solo.winner='';solo.last=0;
-  solo.tree=$('rTreeSel').value==='pro'?'pro':'sport';solo.target=raceLen();
-  solo.p={name:rMe,st:0,stp:0,d:0,v:0,fin:0,rt:0,et:0,mk:[0,0,0],vf:0,foul:false,bo:false,dial:nn($('rDial').value)};
-  soloPush('stage');
-  solo.tm.push(setTimeout(()=>{if(rs.phase==='stage')soloStop()},60000));
-}
-function soloTree(){
-  if(!solo.on||rs.phase!=='stage')return;
-  const p=solo.p,pro=solo.tree==='pro',green=pro?400:1500,later=(ms,fn)=>solo.tm.push(setTimeout(fn,ms));
-  soloPush('count');
-  if(pro)later(0,()=>{p.stp=3;soloPush('count')});
-  else[1,2,3].forEach(k=>later((k-1)*500,()=>{p.stp=k;soloPush('count')}));
-  later(green,()=>{p.stp=4;soloPush('running')});
-  later(green+90000,()=>{if(rs.phase==='running'){soloClear();soloPush('done')}});
-}
-function soloRecv(o){
-  const p=solo.p;if(!p)return;
-  if(o.t==='p'){
-    if(rs.phase==='stage'){
-      if(o.s!==p.st){p.st=o.s;soloPush('stage')}
-      if(p.st>=2&&!solo.hold){solo.hold=true;solo.tm.push(setTimeout(soloTree,1000))}
-    }else if(rs.phase==='count'||rs.phase==='running'){
-      p.d=Math.min(o.d,solo.target);p.v=o.v;
-      if(o.f||(rs.phase==='count'&&o.d>0))p.foul=true;
-      if(Date.now()-solo.last>100){solo.last=Date.now();soloPush(rs.phase)}
-    }
-  }else if(o.t==='slip'&&p.fin===0&&(rs.phase==='running'||rs.phase==='count')){
-    p.rt=o.rt;p.et=o.et;p.mk=o.mk;p.vf=o.vf;p.d=solo.target;p.fin=Math.max(o.rt,0)+o.et;
-    if(o.rt<0||o.f)p.foul=true;
-    p.bo=p.dial>0&&p.et<p.dial;
-    solo.winner=p.foul?'':p.name;
-    soloClear();soloPush('done');
-  }
-}
-$('rSolo').onclick=()=>{
-  audio();
-  if(rWant){rSay('Leave the online room first');return}
-  if(solo.on&&rs.phase!=='lobby'&&rs.phase!=='done'){soloStop();return}
-  rMe=$('rName').value.trim().replace(/[<>&]/g,'').slice(0,16)||'Solo';
-  soloBegin();
-};
-
 
 // ---- Torque tests: spin-up method (torque = inertia x angular acceleration) ----
 const TQN=4;                          // consecutive pulses used for each acceleration estimate
@@ -1471,7 +1570,7 @@ let head=0,cnt=0,lastSeq=-1,lost=0,fpsCnt=0,peak=0,paused=false,devState=0,senso
 let rec=null,ws=null,lastRun=null,lastGlitch=0,gates=[],lastResult=null,calA=null,calB=null,calRes=null;
 
 function toast(t){const e=$('toast');e.textContent=t;e.classList.add('show');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('show'),2600);}
-function fmt(v,d){return isFinite(v)?v.toFixed(d):'—';}
+function fmt(v,d){return typeof v==='number'&&isFinite(v)?v.toFixed(d):'—';}
 
 // ---------------- Pulse feed (from the board stream) ----------------
 // The board sends every pulse time (microseconds). Here they are turned into the
@@ -1870,7 +1969,7 @@ function fillCfg(){
   $('fPpr').value=cfg.ppr;$('fMr').value=cfg.mr;$('fAm').value=cfg.am;$('fAd').value=cfg.ad;$('fK').value=cfg.k;$('fCm').value=cfg.cm;$('fCd').value=cfg.cd;
   if(document.activeElement!==$('wS'))$('wS').value=cfg.ssid||'';
   showI();
-  $('iNote').textContent='Using I = '+(cfg.I*1e7).toFixed(3)+' g·cm², '+cfg.ppr+' strip'+(cfg.ppr>1?'s':'')+'/rev · timing: 1 µs, taken in the board interrupt';
+  $('iNote').textContent='Using I = '+(cfg.I*1e7).toFixed(3)+' g·cm², '+cfg.ppr+' strip'+(cfg.ppr>1?'s':'')+'/rev · pulses timed on the board';
   $('netInfo').textContent=(boardOnline===null?'':(boardOnline?'Board is on your WiFi network':'Board is running its own network'))+' · address '+location.host;
 }
 ['fAm','fAd','fK','fCm','fCd'].forEach(id=>$(id).addEventListener('input',showI));
@@ -1923,7 +2022,7 @@ function loadBoard(){
     if(m){try{parseCfg(JSON.parse(m));syncPpr();}catch(e){}}
     fillCfg();
   }).catch(()=>{});
-  fetch('/cfg').then(r=>r.text()).then(t=>{boardOnline=(t.split(',')[1]==='1');fillCfg();}).catch(()=>{});
+  fetch('/cfg').then(r=>r.text()).then(t=>{boardOnline=(t.trim()==='1');fillCfg();}).catch(()=>{});
 }
 $('bSave').onclick=()=>{
   if(testState!==0){toast('Finish the test first');return;}
@@ -1941,6 +2040,56 @@ $('bWifi').onclick=()=>{
   const s=$('wS').value.trim();if(!s){toast('Enter the WiFi name');return;}
   if(!confirm('Save and restart the board? It will join: '+s))return;
   fetch('/wifi?'+new URLSearchParams({ssid:s,pass:$('wP').value})).then(()=>toast('Restarting. Reconnect your phone to the same network')).catch(()=>toast('Restarting...'));
+};
+
+// ---------------- Update over WiFi ----------------
+let upSlot='',upRoom=0,upBusy=false;
+async function getVer(){
+  const ab=new AbortController(),tm=setTimeout(()=>ab.abort(),3000);
+  try{const r=await fetch('/ver',{signal:ab.signal,cache:'no-store'});if(!r.ok)throw 0;return (await r.text()).trim().split(',');}
+  finally{clearTimeout(tm);}
+}
+function showVer(v){upSlot=v[1];upRoom=+v[3];$('upVer').textContent='Program built '+v[0];}
+function upSay(t,c){$('upMsg').textContent=t;$('upMsg').style.color=c?'var(--'+c+')':'';}
+getVer().then(showVer).catch(()=>{});
+const upWait=ms=>new Promise(r=>setTimeout(r,ms));
+async function upWatch(old){
+  const t0=Date.now();
+  while(Date.now()-t0<90000){
+    await upWait(2000);
+    let v;try{v=await getVer();}catch(e){continue;}
+    if(v[1]===old){if(Date.now()-t0<8000)continue;showVer(v);upSay('The new program could not start, so the board went back to the old one.','er');return;}
+    if(v[2]==='1'){upSay('New program is running. Checking it for a few seconds, keep the power on...','wa');continue;}
+    showVer(v);upSay('Update finished. Reloading the page...','ok');setTimeout(()=>location.reload(),1500);return;
+  }
+  upSay('The board has not come back on this address. Check your phone is on the same network, then reload the page.','wa');
+}
+$('bUp').onclick=async()=>{
+  if(upBusy)return;
+  const f=$('upFile').files[0];
+  if(!f){upSay('Choose the .ino.bin file first','wa');return;}
+  if(/(bootloader|partitions|merged)\.bin$/i.test(f.name)){upSay('Wrong file. Choose the one ending in .ino.bin','er');return;}
+  try{showVer(await getVer());}catch(e){upSay('The board is not answering. Check the WiFi.','er');return;}
+  if(!upRoom){upSay('This partition scheme has no room for WiFi updates. Pick one with two app slots and upload by USB once.','er');return;}
+  if(f.size>upRoom){upSay('That file is too big for the board ('+Math.round(f.size/1024)+' KB, limit '+Math.round(upRoom/1024)+' KB).','er');return;}
+  if(liveRpm>50){upSay('Stop the motor first','wa');return;}
+  if(!confirm('Update the board with '+f.name+'?'))return;
+  upBusy=true;$('bUp').disabled=true;$('upBar').style.display='';$('upFill').style.width='0';
+  const old=upSlot,fd=new FormData(),x=new XMLHttpRequest();
+  fd.append('f',f,'program.bin');
+  const end=()=>{upBusy=false;$('bUp').disabled=false;$('upBar').style.display='none';};
+  x.open('POST','/update');x.setRequestHeader('X-Update-Pass',$('upPass').value.replace(/[^\x20-\x7e]/g,'?'));
+  x.upload.onprogress=e=>{if(!e.lengthComputable)return;const p=Math.round(100*e.loaded/e.total);$('upFill').style.width=p+'%';upSay(p<100?'Sending '+p+'%. Keep this page open.':'Checking the file...');};
+  x.onload=async()=>{
+    if(x.status!==200){upSay('Not updated: '+(x.responseText||'error '+x.status),'er');end();return;}
+    upSay('Installed. The board is restarting...','wa');await upWatch(old);end();
+  };
+  x.onerror=async()=>{upSay('Connection dropped. Checking the board...','wa');await upWait(4000);
+    let v=null;for(let i=0;i<8&&!v;i++){try{v=await getVer();}catch(e){await upWait(2000);}}
+    if(v&&v[1]!==old)await upWatch(old);
+    else upSay('Not updated: the connection dropped. The old program is still on the board, so just try again.','er');
+    end();};
+  x.send(fd);
 };
 
 // ---------------- Inertia calibration ----------------
@@ -1994,9 +2143,9 @@ $('bCalApply').onclick=()=>{
 // fitted by least squares (grid over tau, exact linear solve for Rinf and A),
 // separately for FWD and REV. Progress = 1 - exp(-t/tau). Done at 95% or when
 // the last 3 cycles gained less than the set threshold.
-const BI={st:'off',cyc:[],cur:null,cool0:0,beepT:0,model:{},audio:null};
-try{const s=JSON.parse(localStorage.getItem('ptk_breakin')||'null');if(s&&s.cyc)BI.cyc=s.cyc;if(s&&s.name)$('biName').value=s.name;}catch(e){}
-function biSave(){try{localStorage.setItem('ptk_breakin',JSON.stringify({cyc:BI.cyc,name:$('biName').value}));}catch(e){}}
+const BI={plan:null,fz:null,st:'off',cyc:[],cur:null,cool0:0,beepT:0,model:{},audio:null};
+try{const s=JSON.parse(localStorage.getItem('ptk_breakin')||'null');if(s&&s.cyc)BI.cyc=s.cyc.map(k=>{if(!(k.cool>=0&&k.cool<1e6))k.cool=null;for(const f of ['heat','fric','wob','rs','re','v'])if(typeof k[f]!=='number')k[f]=NaN;return k;});if(s&&s.plan)BI.plan=s.plan;if(s&&s.name)$('biName').value=s.name;}catch(e){}
+function biSave(){try{localStorage.setItem('ptk_breakin',JSON.stringify({cyc:BI.cyc,plan:BI.plan,name:$('biName').value}));}catch(e){}}
 function biSay(t,cls){const e=$('biCoach');e.textContent=t;e.className='state'+(cls?' '+cls:'');}
 function biBeep(n,f){
   if(!$('biSnd').checked)return;
@@ -2005,6 +2154,10 @@ function biBeep(n,f){
       const t=a.currentTime+i*0.25;g.gain.setValueAtTime(0.0001,t);g.gain.exponentialRampToValueAtTime(0.3,t+0.02);g.gain.exponentialRampToValueAtTime(0.0001,t+0.18);o.start(t);o.stop(t+0.2);}}catch(e){}
   try{navigator.vibrate&&navigator.vibrate(n>1?[200,100,200]:200);}catch(e){}
 }
+// Settled rpm corrected to the session's first voltage (rpm rises about in step with volts)
+function biVref(){const k=BI.cyc.find(c=>isFinite(c.v)&&c.v>0.3);return k?k.v:NaN;}
+function biR(k){const vr=biVref();return isFinite(vr)&&isFinite(k.v)&&k.v>0.3?k.rpm*vr/k.v:k.rpm;}
+const biUse=k=>!k.skip&&k.rpm>0;
 function biDir(){return $('biAlt').checked&&(BI.cyc.length%2===1)?'REV':'FWD';}
 function biFitSat(x,y){
   const n=x.length;if(n<3)return null;
@@ -2020,8 +2173,8 @@ function biFitSat(x,y){
 function biModel(){
   const out={};
   for(const d of ['FWD','REV']){
-    const c=BI.cyc.filter(k=>k.dir===d&&k.rpm>0);if(!c.length)continue;
-    const x=c.map(k=>k.tCum/60),y=c.map(k=>k.rpm);
+    const c=BI.cyc.filter(k=>k.dir===d&&biUse(k));if(!c.length)continue;
+    const x=c.map(k=>k.tCum/60),y=c.map(k=>biR(k));
     const f=biFitSat(x,y),last3=c.slice(-4);
     let recent=NaN;if(last3.length>=4)recent=100*(last3[3].rpm-last3[0].rpm)/last3[0].rpm;
     let prog=NaN,eta=NaN,pred=NaN;
@@ -2031,6 +2184,7 @@ function biModel(){
   BI.model=out;return out;
 }
 function biUpdateUI(){
+  biShowFz();
   const m=biModel(),ds=Object.keys(m),all=BI.cyc;
   $('biCyc').textContent=all.length;
   $('biMin').textContent=(all.reduce((a,k)=>a+k.run,0)/60).toFixed(1);
@@ -2046,8 +2200,8 @@ function biUpdateUI(){
   $('biFric').textContent=fr.length>=2?((fr[fr.length-1].fric-fr[0].fric)/fr[0].fric*100).toFixed(1)+'%':(fr.length?fr[0].fric.toFixed(4):'—');
   // table
   const tb=$('biTab').tBodies[0];tb.innerHTML='';const first={};
-  all.forEach((k,i)=>{if(!(k.dir in first))first[k.dir]=k.rpm;const tr=document.createElement('tr');
-    tr.innerHTML='<td>'+(i+1)+'</td><td>'+k.dir+'</td><td>'+Math.round(k.run)+'</td><td>'+Math.round(k.rpm)+'</td><td>'+(100*(k.rpm-first[k.dir])/first[k.dir]).toFixed(2)+'</td><td>'+fmt(k.heat,2)+'</td><td>'+fmt(k.fric,4)+'</td><td>'+(k.cool!=null?Math.round(k.cool):'')+'</td><td style="text-align:left">'+esc(k.note||'')+'</td>';tb.appendChild(tr);});
+  all.forEach((k,i)=>{if(!(k.dir in first)&&!k.skip)first[k.dir]=biR(k);const tr=document.createElement('tr');
+    tr.innerHTML='<td>'+(i+1)+'</td><td>'+k.dir+'</td><td>'+Math.round(k.run)+'</td><td>'+fmt(k.v,2)+'</td><td>'+Math.round(k.rpm)+(k.skip?'*':'')+'</td><td>'+(100*(biR(k)-first[k.dir])/first[k.dir]).toFixed(2)+'</td><td>'+fmt(k.heat,2)+'</td><td>'+fmt(k.fric,4)+'</td><td>'+fmt(k.wob,3)+'</td><td>'+(k.cool!=null?Math.round(k.cool):'')+'</td><td style="text-align:left">'+esc(k.note||'')+'</td>';tb.appendChild(tr);});
   // chart
   const series=[];let ymin=1e9,ymax=0,xmax=1,fmax=0;
   const col={FWD:'#39d0ff',REV:'#3fb950'};
@@ -2059,7 +2213,107 @@ function biUpdateUI(){
   if(series.length){const pad=Math.max(50,(ymax-ymin)*0.15);
     plot($('cBi'),{series,xMin:0,xMax:xmax*1.05,yMin:ymin-pad,yMax:ymax+pad,y2:fr.length>0,y2Min:0,y2Max:fmax*1.3||1,xLabel:'run minutes',yLabel:'rpm'});}
 }
+// ---- Fuzzy coach ----
+// Each reading is turned into a degree from 0 (not at all) to 1 (fully), rules combine the
+// degrees, and the answers are blended, so there are no sudden jumps at a cut-off.
+// The user's run and rest times are the starting point; the coach moves away from them
+// a bit at a time, within limits. The heat alarm stays a hard limit on top of this.
+const ramp=(v,a,b)=>Math.max(0,Math.min(1,(v-a)/(b-a)));
+const biBase=()=>({run:clampN($('biRun').value,10,900,60),cool:clampN($('biCool').value,0,1800,120)});
+const biSmart=()=>$('biFz').checked;
+function biPlan(){const b=biBase();return biSmart()&&BI.plan?BI.plan:b;}
+function biFeatures(){
+  const k=BI.cyc[BI.cyc.length-1],same=BI.cyc.filter(c=>c.dir===k.dir&&biUse(c)),p=same.slice(0,-1),last=p[p.length-1],before=BI.cyc[BI.cyc.length-2];
+  const lim=Math.max(0.2,+$('biHeat').value||1.5),f={n:same.length,heat:isFinite(k.heat)?-k.heat/lim:0,gain:NaN,rec:1,fric:NaN,wob:NaN,cut:false};
+  const g=same.slice(-4);
+  if(g.length>=3){const l=linreg(g.map((c,i)=>i),g.map(c=>biR(c)));f.gain=100*l.m/biR(g[0]);}          // % rpm per cycle
+  else if(g.length===2)f.gain=100*(biR(g[1])-biR(g[0]))/biR(g[0]);
+  if(last&&isFinite(last.rs)&&isFinite(last.re)&&isFinite(k.rs)){                                     // did the last rest bring the rpm back?
+    const sag=last.rs-last.re;if(sag>0.003*last.rs)f.rec=Math.max(0,Math.min(1,(k.rs-last.re)/sag));
+  }
+  // RPM gained from wearing in hides RPM lost to heat, so take the wear-in rate (start of run to
+  // start of run, both rested) back out of the slope seen during the run
+  if(last&&isFinite(last.rs)&&isFinite(k.rs)&&isFinite(k.heat)&&last.run>0){
+    // wear-in rate now, from the fitted bedding-in curve (steadier than two single readings)
+    const md=BI.model[k.dir],ft=md&&md.f;let wear=0;
+    if(ft&&ft.A>0&&ft.r2>0.5){const xm=k.tCum/60-k.run/120;wear=100*(ft.A/ft.tau)*Math.exp(-xm/ft.tau)/ft.R;}
+    f.heat=(Math.min(wear,8)-k.heat)/lim;
+  }
+  f.heat=Math.min(f.heat,f.heat*lim*k.run/60/1.2);   // a loss well under 1% over the run is nothing to worry about
+  f.cut=!!(before&&before.cool!=null&&before.pc>0&&before.cool<0.8*before.pc);
+  const base=q=>{const v=p.slice(-4).map(c=>c[q]).filter(x=>isFinite(x)&&x>0);return v.length>=2?median(v):NaN;};
+  const bf=base('fric'),bw=base('wob');
+  if(isFinite(bf)&&isFinite(k.fric))f.fric=100*(k.fric-bf)/bf;
+  if(isFinite(bw)&&isFinite(k.wob))f.wob=k.wob/bw;
+  return f;
+}
+function biFuzzy(f,thr){
+  const g=isFinite(f.gain)?f.gain:null,min=Math.min,max=Math.max;
+  const known=g===null?0:1,gainHi=known*ramp(g,thr,4*thr),gainLo=known-gainHi,falling=g===null||f.n<4?0:ramp(-g,2*thr,6*thr);
+  const cold=1-ramp(f.heat,0.15,0.5),hot=ramp(f.heat,0.5,1),warm=max(0,1-cold-hot);
+  const tired=(1-ramp(f.rec,0.6,0.95))*(f.cut?0.3:1);
+  const fr=isFinite(f.fric)?f.fric:0,wb=isFinite(f.wob)?f.wob:1;
+  const jump=ramp(fr,15,35),rough=ramp(wb,2,4);
+  const fault=max(jump,rough,min(ramp(fr,10,25),ramp(wb,1.4,2.2)),min(falling,ramp(fr,8,20)),falling*0.7);
+  // [strength, run x, rest x, reason]
+  const rules=[
+    [min(1-known,1-hot),1,1,'Still learning this motor'],
+    [min(gainHi,cold),1.15,0.85,'RPM still climbing and the motor stays cool'],
+    [min(gainHi,warm),0.9,1.15,'RPM still climbing but it is warming up'],
+    [min(gainLo,cold),1,1,'Gains are getting small, motor is cool'],
+    [min(gainLo,warm),0.75,1.3,'Small gains and it is warming up'],
+    [hot,0.6,1.7,'RPM sagged a lot during the run: getting hot'],
+    [tired,0.85,1.6,'RPM had not recovered after the last rest'],
+    [fault,0.5,1.8,'Something changed in the motor']];
+  let w=0,a=0,b=0;for(const r of rules){w+=r[0];a+=r[0]*r[1];b+=r[0]*r[2];}
+  const why=rules.filter(r=>r[0]>=0.25).sort((x,y)=>y[0]-x[0]).slice(0,2).map(r=>r[3]);
+  let warn='';
+  if(fault>=0.6)warn=jump>=0.6||fr>20?'Friction jumped '+Math.round(fr)+'%. Check the oil, the shaft and that nothing is rubbing.':
+    rough>=0.6||wb>1.4&&falling<0.6?'The speed is '+wb.toFixed(1)+' times rougher than before. Check the brushes, the leads and the sensor mark.':
+    'RPM is falling from run to run. Check the voltage is steady, then the motor.';
+  return{calm:min(gainLo,cold,1-tired,1-fault),run:w?a/w:1,cool:w?b/w:1,fault,why,warn};
+}
+// How sure (0 to 1) that the motor is finished: levelled off in every direction, and healthy
+function biSure(m,thr,fault){
+  const need=$('biAlt').checked&&BI.cyc.length>1?['FWD','REV']:Object.keys(m);if(!need.length||BI.cyc.length<4)return 0;
+  let s=1;
+  for(const d of need){const md=m[d];if(!md)return 0;
+    const c=md.recent,flat=isFinite(c)?Math.min(1-ramp(c,0.8*thr,2.5*thr),1-ramp(-c,2*thr,6*thr)):0;
+    const near=isFinite(md.prog)&&md.f&&isFinite(c)?Math.min(ramp(md.prog,0.85,0.97),ramp(md.f.r2,0.6,0.9),1-ramp(-c,2*thr,6*thr)):0;
+    s=Math.min(s,Math.max(flat,near));}
+  return Math.min(s,1-fault);
+}
+function biThink(){                       // after every cycle
+  if(!biSmart()){BI.fz=null;return;}
+  if(BI.cyc[BI.cyc.length-1].skip&&BI.fz)return;          // a short run teaches nothing: keep the plan
+  const b=biBase(),cur=BI.plan||b,thr=Math.max(0.02,+$('biDone').value||0.3),k=BI.cyc[BI.cyc.length-1];
+  biModel();const z=biFuzzy(biFeatures(),thr/3);
+  const pull=0.3*z.calm,runNow=cur.run+(b.run-cur.run)*pull,coolNow=cur.cool+(b.cool-cur.cool)*pull;   // calm: drift back to the user's times
+  BI.plan={run:Math.round(clampN(runNow*z.run,Math.min(b.run,Math.max(20,0.5*b.run)),1.5*b.run,b.run)),
+           cool:Math.round(clampN(Math.max(coolNow,20)*z.cool,0.6*b.cool,Math.max(120,4*b.cool),b.cool))};
+  z.sure=biSure(biModel(),thr,z.fault);if(z.sure>=0.75)z.why=['RPM has levelled off and nothing looks wrong'];BI.fz=z;
+  const vr=biVref();
+  if(!z.warn&&isFinite(vr)&&isFinite(k.v)&&k.v<0.95*vr)z.warn='Supply dropped from '+vr.toFixed(2)+' V to '+k.v.toFixed(2)+' V. Charge or swap the battery: RPM is corrected, but a steady supply is best.';
+  if(z.warn)k.note=(k.note?k.note+' · ':'')+z.warn;
+}
+function biShowFz(){
+  const p=biPlan(),z=BI.fz,k=BI.cyc[BI.cyc.length-1];
+  $('biNext').textContent=Math.round(p.run)+' / '+Math.round(p.cool);
+  $('biConf').textContent=z?Math.round(100*z.sure)+'%':'—';
+  {const vr=biVref(),vn=window.boardV;$('biV').textContent=isFinite(vr)?vr.toFixed(2)+' → '+(isFinite(vn)?vn.toFixed(2):'—'):isFinite(vn)?vn.toFixed(2)+' V':'—';}
+  $('biWob').textContent=k&&isFinite(k.wob)?'±'+k.wob.toFixed(3)+'%':'—';
+  const e=$('biWhy');e.textContent=z?(z.warn?'CHECK: '+z.warn+' ':'')+'Why: '+z.why.join('. ')+'.':'';e.style.color=z&&z.warn?'var(--wa)':'';
+}
+['biRun','biCool','biFz'].forEach(id=>$(id).addEventListener('change',()=>{BI.plan=null;BI.fz=null;biShowFz();}));
+// Turn-to-turn speed wobble in %, from the latest pulses
+function biWobble(){
+  const p=cfg.ppr|0||1,m=Math.min(eCnt-2*p-1,ERING-2*p-2,400),d=[];if(m<30)return NaN;
+  for(let i=1;i<m;i+=p){const a=ering[(eCnt-i)&EM],b=ering[(eCnt-i-p)&EM],c=ering[(eCnt-i-2*p)&EM],t=a-b,u=b-c;if(t>0&&u>0&&t<STOP_S&&u<STOP_S)d.push(Math.abs(t-u)/((t+u)/2));}
+  return d.length>=15?median(d)*100*1.05:NaN;     // median difference to 1 sigma of one turn
+}
+
 function biDoneCheck(){
+  if(biSmart())return BI.fz&&BI.fz.sure>=0.75?'Break-in COMPLETE — rpm has levelled off ('+Math.round(100*BI.fz.sure)+'% sure). Stop now to save the brushes.':null;
   const m=BI.model,ds=Object.keys(m);if(!ds.length)return null;
   const thr=+$('biDone').value;
   const ok=ds.every(d=>{const md=m[d];return (isFinite(md.recent)&&md.recent<thr)||(isFinite(md.prog)&&md.prog>=0.95);});
@@ -2072,21 +2326,21 @@ function biFrame(t,rpm){
   const now=t;
   if(BI.st==='wait'||BI.st==='cool'){
     if(rpm>800){
-      if(BI.st==='cool'&&BI.cyc.length){const k=BI.cyc[BI.cyc.length-1];k.cool=(now-BI.cool0);if(k.cool<0.8*+$('biCool').value)k.note=(k.note?k.note+' · ':'')+'next run started early';}
-      BI.cur={t0:now,gates:[],dir:biDir(),coast:[],peak:0,warned:false,offSaid:false};BI.st='run';biBeep(1,660);
+      if(BI.st==='cool'&&BI.cyc.length&&BI.cool0!==null){const k=BI.cyc[BI.cyc.length-1];k.cool=(now-BI.cool0);k.pc=biPlan().cool;if(k.cool<0.8*k.pc&&!/started early/.test(k.note||''))k.note=(k.note?k.note+' · ':'')+'next run started early';}
+      BI.cur={t0:now,wob:[],vs:[],bad:0,gates:[],dir:biDir(),coast:[],peak:0,warned:false,offSaid:false};BI.st='run';biBeep(1,660);
     } else if(BI.st==='cool'){
-      const left=Math.ceil(+$('biCool').value-(now-BI.cool0));
-      if(left>0)biSay('Cooling… '+left+' s. Next: '+biDir()+(biDir()==='REV'?' (swap the motor leads)':''),'');
+      const left=BI.cool0===null?0:Math.ceil(biPlan().cool-(now-BI.cool0));
+      if(left>0)biSay((BI.fz&&BI.fz.warn?'CHECK THE MOTOR. '+BI.fz.warn+' ':'')+'Cooling… '+left+' s. Next: '+biDir()+($('biAlt').checked?' (swap the motor leads)':''),BI.fz&&BI.fz.warn?'armed':'');
       else{biSay('Ready — switch ON for run '+(BI.cyc.length+1)+' ('+biDir()+')','armed');if(now-BI.beepT>15){biBeep(2,990);BI.beepT=now;}}
     }
     return;
   }
   if(BI.st==='run'){
-    const c=BI.cur,el=now-c.t0,runS=+$('biRun').value;
+    const c=BI.cur,el=now-c.t0,runS=biPlan().run;
     if(rpm>c.peak)c.peak=rpm;
     if(c.peak>2000&&rpm<0.9*(c.gates.length?c.gates[c.gates.length-1][1]:c.peak)){BI.st='coast';c.tOff=now;c.coast=[];return;}
     if(el>=runS){biSay('Switch OFF now — run '+(BI.cyc.length+1)+' done','rec');if(!c.offSaid||now-BI.beepT>5){biBeep(3,880);BI.beepT=now;c.offSaid=true;}}
-    else if(!c.warned)biSay('Running '+c.dir+' · '+Math.round(runS-el)+' s left','rec');
+    else if(!c.warned)biSay('Running '+c.dir+' · '+Math.round(runS-el)+' s left'+(el<15?' (settling)':''),'rec');
     return;
   }
   if(BI.st==='coast'){
@@ -2098,12 +2352,16 @@ function biFrame(t,rpm){
 function biGate(rpm){
   if(BI.st!=='run'||!BI.cur)return;
   const c=BI.cur,el=(tB[(head-1+N)%N])-c.t0;
-  if(el>4&&rpm>0)c.gates.push([el,rpm]);
+  if(el>4&&rpm>0){c.gates.push([el,rpm]);const w=biWobble();if(isFinite(w))c.wob.push(w);}
   // heat watch: slope over the last 10 gates
-  if(c.gates.length>=10){
-    const g=c.gates.slice(-10),r=linreg(g.map(v=>v[0]),g.map(v=>v[1]));
+  if(isFinite(window.boardV)&&el>2)c.vs.push(window.boardV);
+  // heat watch: ignore the first 15 s, look at 30 s, and only alarm after 5 bad seconds in a row
+  const hg=c.gates.filter(v=>v[0]>=15);
+  if(hg.length>=20){
+    const g=hg.slice(-30),r=linreg(g.map(v=>v[0]),g.map(v=>v[1]));
     const pm=r.m*60/g[g.length-1][1]*100; c.heatNow=pm;
-    if(pm<-+$('biHeat').value&&!c.warned){c.warned=true;biSay('HOT — rpm falling '+pm.toFixed(1)+'%/min. Switch OFF and cool','rec');biBeep(4,520);c.note='heat alarm';}
+    c.bad=pm<-+$('biHeat').value?c.bad+1:0;
+    if(c.bad>=5&&!c.warned){c.warned=true;biSay('HOT — rpm falling '+pm.toFixed(1)+'%/min. Switch OFF and cool','rec');biBeep(4,520);c.note='heat alarm';}
   }
 }
 function biFinishCycle(now){
@@ -2112,13 +2370,22 @@ function biFinishCycle(now){
   // settled rpm: median of the last 60% of gates
   const tail=g.slice(Math.floor(g.length*0.4)).map(v=>v[1]);
   const rpm=tail.length?median(tail):NaN;
-  let heat=NaN;if(g.length>=6){const r=linreg(g.map(v=>v[0]),g.map(v=>v[1]));heat=r.m*60/rpm*100;}
+  let heat=NaN;{const hg=g.filter(v=>v[0]>=15);if(hg.length>=8){const r=linreg(hg.map(v=>v[0]),hg.map(v=>v[1]));heat=r.m*60/rpm*100;}}
   // friction from coast: decel between 70% and 30% of settled speed
   let fric=NaN;const pts=c.coast.filter(p=>p[1]<0.7*rpm&&p[1]>0.3*rpm);
   if(pts.length>=8){const r=linreg(pts.map(p=>p[0]),pts.map(p=>p[1]*TAU/60));if(r&&r.m<0)fric=-r.m*cfg.I*1000;}
-  if(!isFinite(rpm)||run<8){biSay('Run too short to learn from — run at least 10 s','armed');BI.st='cool';BI.cool0=now;return;}
-  BI.cyc.push({dir:c.dir,run,rpm,heat,fric,tCum:BI.cyc.filter(k=>k.dir===c.dir).reduce((a,k)=>a+k.run,0)+run,cool:null,note:c.note||'',time:new Date().toISOString()});
-  biSave();biUpdateUI();
+  if(!isFinite(rpm)||run<8){biSay('Run too short to learn from — run at least 20 s','armed');BI.st='cool';BI.cool0=now;return;}
+  const skip=run<20;
+  // friction must look like the others: drop wild coast-downs (cut short or bumped)
+  {const fv=BI.cyc.filter(k=>isFinite(k.fric)&&k.fric>0).slice(-6).map(k=>k.fric);
+   if(isFinite(fric)&&(fric<=0||fv.length>=2&&(fric<0.5*median(fv)||fric>2*median(fv)))){fric=NaN;c.note=(c.note?c.note+' · ':'')+'friction reading ignored (coast-down looked wrong)';}}
+  const vAvg=c.vs.length>=3?median(c.vs):NaN;
+  if(skip)c.note=(c.note?c.note+' · ':'')+'short run, not used for learning';
+  const avg=a=>a.length?a.reduce((x,y)=>x+y[1],0)/a.length:NaN,settled=g.filter(v=>v[0]<=run-1);
+  BI.cyc.push({dir:c.dir,run,rpm,heat,fric,rs:avg(settled.filter(v=>v[0]>=15).slice(0,3)),re:avg(settled.slice(-3)),wob:c.wob.length?median(c.wob):NaN,tCum:BI.cyc.filter(k=>k.dir===c.dir).reduce((a,k)=>a+k.run,0)+run,skip,v:vAvg,cool:null,note:c.note||'',time:new Date().toISOString()});
+  biThink();biSave();biUpdateUI();
+  if(skip)biSay('Short run ('+Math.round(run)+' s), not used. Next time run at least 20 s.','armed');
+  if(BI.fz&&BI.fz.warn)biBeep(4,520);
   const done=biDoneCheck();
   if(done){biSay(done,'rec');biBeep(5,1200);BI.st='off';return;}
   BI.st='cool';BI.cool0=now;
@@ -2126,15 +2393,15 @@ function biFinishCycle(now){
 $('biStart').onclick=()=>{
   try{if(!BI.audio)BI.audio=new (window.AudioContext||window.webkitAudioContext)();BI.audio.resume();}catch(e){}
   try{navigator.wakeLock&&navigator.wakeLock.request('screen').catch(()=>{});}catch(e){}
-  BI.st=BI.cyc.length?'cool':'wait';BI.cool0=-1e9;
+  BI.st=BI.cyc.length?'cool':'wait';BI.cool0=null;
   biSay(BI.cyc.length?'Session resumed — switch ON for run '+(BI.cyc.length+1)+' ('+biDir()+')':'Switch the motor ON ('+biDir()+') to start run 1','armed');
 };
 $('biEnd').onclick=()=>{BI.st='off';BI.cur=null;biSay('Session paused. Press Start to continue.','');};
-$('biReset').onclick=()=>{if(!confirm('Clear this break-in session?'))return;BI.cyc=[];BI.st='off';BI.cur=null;biSave();biUpdateUI();biSay('Not started','');
+$('biReset').onclick=()=>{if(!confirm('Clear this break-in session?'))return;BI.cyc=[];BI.plan=null;BI.fz=null;BI.st='off';BI.cur=null;biSave();biUpdateUI();biSay('Not started','');
   ['biProg','biEta','biGain','biPred','biFric','biFit'].forEach(id=>$(id).textContent='—');plot($('cBi'),{series:[],xMin:0,xMax:1,yMin:0,yMax:1});};
 $('biCsv').onclick=()=>{if(!BI.cyc.length){toast('No cycles yet');return;}
-  const out=['motor,voltage,cycle,dir,time,run_s,settled_rpm,heat_pct_per_min,friction_mNm,cool_s,note'];
-  BI.cyc.forEach((k,i)=>out.push(['\x22'+$('biName').value.replace(/\x22/g,'\x22\x22')+'\x22','\x22'+$('biVolt').value.replace(/\x22/g,'\x22\x22')+'\x22',i+1,k.dir,k.time,k.run.toFixed(1),k.rpm.toFixed(1),fmt(k.heat,3),fmt(k.fric,5),k.cool!=null?k.cool.toFixed(0):'','\x22'+k.note+'\x22'].join(',')));
+  const out=['motor,voltage,cycle,dir,time,run_s,volts,settled_rpm,rpm_at_start_volts,used,heat_pct_per_min,friction_mNm,wobble_pct,cool_s,note'];
+  BI.cyc.forEach((k,i)=>out.push(['\x22'+$('biName').value.replace(/\x22/g,'\x22\x22')+'\x22','\x22'+$('biVolt').value.replace(/\x22/g,'\x22\x22')+'\x22',i+1,k.dir,k.time,k.run.toFixed(1),fmt(k.v,3),k.rpm.toFixed(1),biR(k).toFixed(1),k.skip?0:1,fmt(k.heat,3),fmt(k.fric,5),fmt(k.wob,4),k.cool!=null?k.cool.toFixed(0):'','\x22'+k.note+'\x22'].join(',')));
   download('breakin-'+stamp()+'.csv',out.join('\n'));};
 biUpdateUI();
 
@@ -2153,7 +2420,7 @@ setMode(cfg.mode==='tach'||cfg.mode==='lab'?cfg.mode:'speed');
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\nPeople's Toolkit Mega v2.0");
+  Serial.println("\nPeople's Toolkit Mega v2.2");
 
   fsOk = LittleFS.begin(true);
   if (!fsOk) Serial.println("LittleFS mount failed - RPM log unavailable (pick a partition scheme with storage)");
@@ -2162,11 +2429,15 @@ void setup() {
   gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
   setupInput(CH_TCRT, (gpio_num_t)TCRT_PIN, TCRT_EDGE);
 
+  inaBegin();
   loadWifi();
+  if (prefs.getInt("sens", SENS_TCRT) == SENS_QRE && !applySensor(SENS_QRE, true)) applySensor(SENS_TCRT, true);
   WiFi.setHostname("peoplestoolkit-race");
   WiFi.mode(WIFI_STA);
-  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
-  for (int i = 0; i < 30 && WiFi.status() != WL_CONNECTED; i++) delay(500);   // wait up to 15 s
+  if (wifiSsid.length()) {
+    WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+    for (int i = 0; i < 30 && WiFi.status() != WL_CONNECTED; i++) delay(500);   // wait up to 15 s
+  }
 
   if (WiFi.status() == WL_CONNECTED) {
     online = true;
@@ -2183,8 +2454,13 @@ void setup() {
     setSensor(server.arg("on") == "1");
     server.send(200, "text/plain", "ok");
   });
-  server.on("/cfg", []() {                    // tells the page where the race server is
-    server.send(200, "text/plain", String(RACE_HOST) + "," + (online ? "1" : "0"));
+  static const char* wanted[] = {"X-Update-Pass"};
+  server.collectHeaders(wanted, 1);
+  server.on("/ver", handleVer);
+  server.on("/update", HTTP_POST, handleUpdateEnd, handleUpdateData);
+  server.on("/senstype", handleSensorType);
+  server.on("/cfg", []() {                    // tells the page if the board is on your WiFi (1) or its own network (0)
+    server.send(200, "text/plain", online ? "1" : "0");
   });
   server.on("/lab", handleLab);
   server.on("/labsave", handleLabSave);
@@ -2197,14 +2473,21 @@ void setup() {
   server.begin();
   sseServer.begin();
   sseServer.setNoDelay(true);
+  checkTrial();
 }
 
 void loop() {
   server.handleClient();
   acceptClients();
   serviceChatter();
+  inaPoll();
 
   uint32_t ms = millis();
+  if (otaTrial && ms - otaTrialAt > 15000) {             // a new program has run fine for a while: keep it
+    esp_ota_mark_app_valid_cancel_rollback();
+    otaTrial = false;
+    Serial.println("Update confirmed");
+  }
 
   static uint32_t lastInfo = 0, lastTrips = 0;
   if (ms - lastInfo >= 5000) {              // repeat the address so you can't miss it
@@ -2262,9 +2545,9 @@ void loop() {
 
   static char buf[2600];
   int len = snprintf(buf, sizeof(buf),
-                     "data: {\"hz\":%.2f,\"n\":%lu,\"on\":%d,\"t\":%lu,\"w\":%lu,\"p\":[",
+                     "data: {\"hz\":%.2f,\"n\":%lu,\"on\":%d,\"t\":%lu,\"w\":%lu,\"s\":%d,\"b\":%d,\"l\":%d,\"v\":%.3f,\"p\":[",
                      hzNow, (unsigned long)nNow, sensorOn ? 1 : 0, (unsigned long)ms,
-                     (unsigned long)trips);
+                     (unsigned long)trips, (int)sensorType, (int)qreBlack, (int)qreWhite, volts);
   uint32_t i = sentHead;
   for (; i != h && len < (int)sizeof(buf) - 24; i++) {
     len += snprintf(buf + len, sizeof(buf) - len, "%s%lu", (i == sentHead) ? "" : ",", (unsigned long)snap[i & RING_MASK]);
