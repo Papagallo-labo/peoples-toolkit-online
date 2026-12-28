@@ -50,7 +50,7 @@ Your charger supplies clean, known volts. This board watches the shaft and does 
 
 ## Status: please read
 
-- The full v6 sketch compiles, and the break-in engine was tested against a computer model of a motor and charger. **Break-in results still need checking on real motors.** The screenshots show simulated data.
+- The full v6 sketch compiles, and the break-in engine was tested against a computer model of a motor and charger. An earlier version's break-in coach was used on a real Hyper-Dash 3: over 8 short runs, speeds in the same direction stayed within about 4% of each other. That session showed no break-in gain. **The v6 Autopilot break-in still needs checking on real motors.** The screenshots show simulated data.
 - **Restarts:** earlier test builds sometimes restarted by themselves. v6 has not restarted in our own testing. Aim the TCRT5000 so its LED switches cleanly on the mark. If your board does restart, please open an issue with the serial log.
 - Resistance, torque and current are estimates. They depend on the armature weight and diameter you enter in Motor lab.
 
