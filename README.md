@@ -51,7 +51,7 @@ Your charger supplies clean, known volts. This board watches the shaft and does 
 ## Status: please read
 
 - The full v6 sketch compiles, and the break-in engine was tested against a computer model of a motor and charger. **Break-in results still need checking on real motors.** The screenshots show simulated data.
-- **Known issue: unexpected restarts.** Our test board has restarted by itself (`TG0WDT_SYS_RST` or an "Interrupt wdt timeout" in the Serial Monitor). The cause isn't confirmed. A badly aimed TCRT5000 is one suspect, so make sure its LED switches cleanly on the mark. If it happens to you, please open an issue with the serial log.
+- **Restarts:** earlier test builds sometimes restarted by themselves. v6 has not restarted in our own testing. Aim the TCRT5000 so its LED switches cleanly on the mark. If your board does restart, please open an issue with the serial log.
 - Resistance, torque and current are estimates. They depend on the armature weight and diameter you enter in Motor lab.
 
 ## Parts
